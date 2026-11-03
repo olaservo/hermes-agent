@@ -14,6 +14,8 @@ from tools.mcp.common import _parse_boolish, _core, _resolve_tool_timeout, mcp_f
 from tools.mcp import config as _config
 from tools.mcp import events as _events
 from tools.mcp import handlers as _handlers
+from tools import mcp_tool_skill_loading as _skills
+from tools.mcp_tool_skills import supports_skills
 from tools.mcp import schema as _schema
 from tools.mcp.handlers import (
     _make_check_fn, _make_get_prompt_handler, _make_list_prompts_handler,
@@ -33,6 +35,7 @@ _UTILITY_ORIGIN_PREFIX = "generated utility "
 _UTILITY_HANDLER_FACTORIES = {
     "list_resources": _make_list_resources_handler, "read_resource": _make_read_resource_handler,
     "list_prompts": _make_list_prompts_handler, "get_prompt": _make_get_prompt_handler,
+    "list_skills": _skills.make_list_skills_handler, "skill_view": _skills.make_skill_view_handler,
     "list_event_types": _events._make_list_event_types_handler, "subscribe_event": _events._make_subscribe_event_handler,
     "unsubscribe_event": _events._make_unsubscribe_event_handler}
 
@@ -44,7 +47,7 @@ def _normalize_server_trust(value: Any) -> str:
     text = str(value).strip().lower()
     if text in (_core._TRUST_FULL, _core._TRUST_UNTRUSTED):
         return text
-    logger.warning("MCP trust: unrecognized trust value %r — treating as 'untrusted' (valid values: full, untrusted)",
+    logger.warning("MCP trust: unrecognized trust value %r â€” treating as 'untrusted' (valid values: full, untrusted)",
                    value)
     return _core._TRUST_UNTRUSTED
 
@@ -74,9 +77,9 @@ def _record_cost_policy(server_name: str, config: dict, key) -> None:
 
 
 def _record_tool_trust_metadata(server_name: str, config: dict, tools: list[Any], key=None) -> None:
-    """Capture per-server trust and per-tool readOnlyHint at discovery — the security boundary: the call-time gate
+    """Capture per-server trust and per-tool readOnlyHint at discovery â€” the security boundary: the call-time gate
     classifies from data we control, never re-read server-supplied state. *key* is the connection (default: the
-    registering profile's own); the ``trust`` policy is recorded under it for the profile that owns it — an
+    registering profile's own); the ``trust`` policy is recorded under it for the profile that owns it â€” an
     adopting profile records its own policy in ``_record_scope_trust``."""
     with _core._lock:
         if key is None:
@@ -150,7 +153,7 @@ def _deregister_mcp_tool_all_scopes(server, tool_name: str) -> None:
 
 def _restore_server_toolset_alias(key) -> None:
     """Keep the process-global alias while any profile still owns tools of a server with this
-    name — including another profile's same-named connection (the alias is per NAME; the
+    name â€” including another profile's same-named connection (the alias is per NAME; the
     registry deregister dropped it after checking only one scope)."""
     from tools.registry import registry
 
@@ -198,6 +201,9 @@ def _select_utility_schemas(server_name: str, server: "MCPServerTask", config: d
         family = _UTILITY_CAPABILITY_ATTRS[handler_key]
         if family == "events":
             return None if _events.events_enabled(config) and _events.events_available(server) else "events unavailable"
+        if family == "skills":
+            return (None if enabled["resources"] and _parse_boolish(tools_filter.get("skills"), default=True)
+                    and supports_skills(server) else "Skills extension or resources not enabled/advertised")
         if not enabled[family]:
             return f"{family} disabled"
         if advertised is not None:
@@ -252,11 +258,11 @@ def _make_tool_filter(name: str, config: dict) -> Callable[[str], bool]:
     nothing), ``tools.exclude`` a blacklist; entries are exact names or fnmatch globs; include wins over exclude."""
     tools_filter = config.get("tools") or {}
     # Selective tool loading: honour include/exclude lists from config. Rules (matching issue #690 spec,
-    # extended with glob support): tools.include — whitelist: only matching tool names are registered
-    # tools.exclude — blacklist: all tools EXCEPT matching ones are registered entries may be exact names or
-    # fnmatch globs (e.g. "*_radar_*") include takes precedence over exclude include: [] → register nothing
+    # extended with glob support): tools.include â€” whitelist: only matching tool names are registered
+    # tools.exclude â€” blacklist: all tools EXCEPT matching ones are registered entries may be exact names or
+    # fnmatch globs (e.g. "*_radar_*") include takes precedence over exclude include: [] â†’ register nothing
     # (an explicit empty whitelist, as written by the install checklist's "uncheck everything" path) Neither
-    # set → register all tools (backward-compatible default)
+    # set â†’ register all tools (backward-compatible default)
     include_raw = tools_filter.get("include")
     include_set = _normalize_name_filter(include_raw, f"mcp_servers.{name}.tools.include")
     exclude_set = _normalize_name_filter(tools_filter.get("exclude"), f"mcp_servers.{name}.tools.exclude")
@@ -335,7 +341,7 @@ def _resolve_name_collisions(name: str, candidates: list[_Candidate]) -> list[_C
     # that native tool out of the registry: the native tool is the capability the user connected the server
     # for, while the generated utility (read_resource/list_resources/list_prompts/get_prompt) is optional
     # sugar that only matters when the server exposes no such tool of its own (#87112). Resolve that
-    # specific collision in favour of the native tool — keep it, drop the shadowed utility — and fall back
+    # specific collision in favour of the native tool â€” keep it, drop the shadowed utility â€” and fall back
     # to the conservative skip-everything only for genuinely ambiguous collisions (two or more native tools
     # normalizing to one name, which we cannot disambiguate). The four utility keys are distinct, so a
     # colliding set holds at most one utility origin.
@@ -347,7 +353,7 @@ def _resolve_name_collisions(name: str, candidates: list[_Candidate]) -> list[_C
         if len(native_origins) == 1 and utility_origins:
             shadowed.update((registry_name, o) for o in utility_origins)
             logger.info(
-                "MCP server '%s': generated utility %s normalizes onto server-native %s — keeping the native tool "
+                "MCP server '%s': generated utility %s normalizes onto server-native %s â€” keeping the native tool "
                 "and dropping the utility (the utility only applies when the server has no such tool of its own)",
                 name, ", ".join(utility_origins), native_origins[0])
         else:
@@ -375,13 +381,13 @@ def _register_candidates(name: str, candidates: list[_Candidate], *, check_fn: C
         if existing_toolset and existing_toolset != toolset_name:  # foreign owner: skip, preserve it
             if lazy:
                 if not c.is_utility:
-                    logger.warning("MCP server '%s' (lazy): cached tool '%s' collides with toolset '%s' — skipping",
+                    logger.warning("MCP server '%s' (lazy): cached tool '%s' collides with toolset '%s' â€” skipping",
                                    name, c.registry_name, existing_toolset)
             elif existing_toolset.startswith("mcp-"):
-                logger.error("MCP server '%s': %s normalizes to '%s', already owned by MCP toolset '%s' — skipping to "
+                logger.error("MCP server '%s': %s normalizes to '%s', already owned by MCP toolset '%s' â€” skipping to "
                              "preserve the existing owner", name, c.origin, c.registry_name, existing_toolset)
             else:
-                logger.warning("MCP server '%s': %s (→ '%s') collides with built-in tool in toolset '%s' — skipping to "
+                logger.warning("MCP server '%s': %s (â†’ '%s') collides with built-in tool in toolset '%s' â€” skipping to "
                                "preserve built-in", name, c.origin, c.registry_name, existing_toolset)
             continue
         registry.register(
@@ -636,7 +642,7 @@ def _register_from_cache_sync(name: str, config: dict, entry: dict) -> list[str]
     call-time gate is identical for live and cached registrations.
 
     Lazy startup (#56832, design by Vansh5632): tools appear in the registry immediately; the first real
-    call routes through ``_get_connected_server_for_call`` → ``_ensure_lazy_server_connected``.
+    call routes through ``_get_connected_server_for_call`` â†’ ``_ensure_lazy_server_connected``.
     """
     from tools.mcp.schema_cache import config_fingerprint, tools_from_cache_entry, utility_tools_from_cache_entry
     tool_timeout = _resolve_tool_timeout(config)

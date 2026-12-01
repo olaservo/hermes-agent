@@ -88,7 +88,7 @@ async def finish(route_name, route, error):
         process_registry.completion_queue.put({
             "type": "mcp_event", "message": f"MCP event subscription {route_name} ended (code {error.get('code')}).",
             "session_key": route["mcp_event"]["session_key"],
-            "parent_session_id": route["mcp_event"].get("parent_session_id"), "session_id": route_name, "event_id": "terminated",
+            "parent_session_id": route["mcp_event"].get("parent_session_id"), "session_id": route_name, "event_id": "terminated", "subscription_ended": True, "subscription_ended": True,
         })
     elif route.get("deliver", "log") != "log":
         # The normal signed control path both removes the route and notifies its destination.

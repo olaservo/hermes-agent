@@ -128,7 +128,20 @@ async def _read(server, route_name, route):
         if value is not None and not isinstance(value, str):
             raise ValueError("Invalid event cursor")
         if occurrence is not None and occurrence.get("eventId") not in recent:
-            await admit(route_name, route, occurrence)
+            retry_delay = 1
+            while True:
+                try:
+                    await admit(route_name, route, occurrence)
+                    break
+                except (ValueError, KeyError):
+                    raise  # Invalid occurrence, not a temporary destination failure.
+                except Exception as exc:
+                    current = (await asyncio.to_thread(events._load_routes, event["server"])).get(route_name)
+                    if current != route:
+                        raise asyncio.CancelledError() from exc
+                    logger.warning("Event %s on %s awaiting local admission: %s", occurrence["eventId"], route_name, exc)
+                    await asyncio.sleep(retry_delay)
+                    retry_delay = min(30, retry_delay * 2)
             recent.append(occurrence["eventId"])
             del recent[:-128]
         if value == cursor and occurrence is None:

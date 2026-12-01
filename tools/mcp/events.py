@@ -173,10 +173,14 @@ def _store_grant(route_name: str, result: dict, url: str) -> Optional[dict]:
     return _mutate_state(mutate, route_must_exist=route_name)
 
 
-def store_cursor(route_name: str, cursor: str) -> None:
+def store_cursor(route_name: str, cursor: Optional[str]) -> None:
     """Persist the newest replay cursor the server sent for a route (occurrences and ``gap``)."""
     def mutate(state: dict) -> None:
-        state[route_name] = {**state.get(route_name, {}), "cursor": cursor}
+        entry = state.setdefault(route_name, {})
+        if cursor is None:
+            entry.pop("cursor", None)
+        else:
+            entry["cursor"] = cursor
     if _load_state().get(route_name, {}).get("cursor") != cursor:
         _mutate_state(mutate, route_must_exist=route_name)
 
@@ -394,11 +398,22 @@ async def _list_event_types(session, args: dict, server_name: str) -> dict:
     return listed
 
 
+def _owner_conflict(route: dict, args: dict, *, subscribing: bool = False) -> bool:
+    from tools.mcp.event_delivery import PROCESS_ID
+    if route.get("deliver") != "session":
+        return subscribing and args.get("deliver") == "session"
+    event = route["mcp_event"]
+    return (event.get("process") != PROCESS_ID or event.get("session_key") != args.get("_session_key")
+            or (subscribing and args.get("deliver") != "session"))
+
+
 async def _subscribe_event(session, args: dict, server_name: str) -> dict:
     url_base = _callback_base()
     arguments = args.get("arguments") or {}
     route_name = _route_name(server_name, args["name"], arguments)
     existing = (await asyncio.to_thread(_load_routes, server_name)).get(route_name)
+    if existing and _owner_conflict(existing, args, subscribing=True):
+        return {"error": "This event subscription belongs to a different destination or session"}
     if existing is not None and existing.get("enabled", True) is False:
         # Only the dashboard's enable action turns a route back on (same rule as hermes_cli.webhook).
         return {"error": f"The subscription to '{args['name']}' with these arguments is turned off in the "
@@ -467,8 +482,11 @@ async def _unsubscribe_event(session, args: dict, server_name: str) -> dict:
     route = (await asyncio.to_thread(_load_routes, server_name)).get(route_name)
     if route is None:
         return {"error": f"No subscription to '{args['name']}' with these arguments on '{server_name}'"}
+    if _owner_conflict(route, args):
+        return {"error": "This event subscription belongs to a different session"}
     if route["mcp_event"].get("mode", "webhook") != "webhook":
-        await asyncio.to_thread(_write_route, route_name, None)
+        if not await asyncio.to_thread(_write_route, route_name, None, expected=route):
+            return {"error": "Subscription changed while unsubscribing"}
         return {"unsubscribed": {"name": args["name"], "arguments": arguments}}
     state = (await asyncio.to_thread(_load_state)).get(route_name, {})
     url = state.get("url") or _callback_url(_callback_base() or "", route_name)
@@ -536,9 +554,10 @@ def _make_events_handler(op: str, label: str, rpc, *, needs_name: bool = True, n
                 return tool_error("'arguments' must be an object")
             if not events_available(server):
                 return tool_error("Server has not negotiated MCP Events")
-            if needs_consent:
+            if needs_consent or op == "events/unsubscribe":
                 from tools.approval_context import get_current_session_key
                 args = {**args, "_session_key": get_current_session_key("")}
+            if needs_consent:
                 if invalid := _subscribe_args_error(args):
                     return tool_error(invalid)
                 if error := _consent_error(server_name, args):
@@ -546,6 +565,8 @@ def _make_events_handler(op: str, label: str, rpc, *, needs_name: bool = True, n
 
             async def _call():
                 async with server._rpc_lock:
+                    if not events_available(server):
+                        return tool_error("Server has not negotiated MCP Events")
                     result = await rpc(server.session, args, server_name)
                 return json.dumps(result, ensure_ascii=False)
             return _handlers._dispatch(

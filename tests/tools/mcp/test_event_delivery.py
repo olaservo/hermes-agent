@@ -64,7 +64,7 @@ async def test_stream_watchdog_cancels_request_and_reconnect_uses_new_id():
 
 
 @pytest.mark.asyncio
-async def test_poll_replays_after_refused_admission_and_drains_backlog(tmp_path, monkeypatch):
+async def test_poll_retries_local_admission_and_drains_backlog(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     route = {"mcp_event": {"server": "server", "name": "x", "arguments": {}, "mode": "poll"}}
     events._write_route("route", route)
@@ -89,10 +89,10 @@ async def test_poll_replays_after_refused_admission_and_drains_backlog(tmp_path,
     monkeypatch.setattr(delivery.asyncio, "sleep", sleep)
     with pytest.raises(asyncio.CancelledError):
         await delivery._read(server, "route", route)
-    assert [req["cursor"] for req in requests] == [None, None, "start", "start", "after"]
-    assert requests[3]["maxAgeMs"] > 0
+    assert [req["cursor"] for req in requests] == [None, None, "start", "after", "after"]
+    assert "maxAgeMs" not in requests[3]
     assert attempts == ["start", "start"] and events._load_state()["route"]["cursor"] == "after"
-    assert sleeps == [1.234, 0, 30, 2.345]
+    assert sleeps == [1.234, 0, 1, 1.234, 2.345]
 
 
 @pytest.mark.asyncio
@@ -164,3 +164,25 @@ async def test_overflow_never_delivers_a_frame_past_a_dropped_event():
     async with aclosing(wire.stream({"name": "x"})) as frames:
         with pytest.raises(ConnectionError):
             await anext(frames)
+
+
+@pytest.mark.asyncio
+async def test_push_retries_null_cursor_occurrence_without_reopening(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    route = {"mcp_event": {"server": "s", "name": "x", "arguments": {}, "mode": "push"}}
+    events._write_route("r", route)
+    attempts, streams = [], []
+    async def stream(params):
+        streams.append(params)
+        assert len(streams) == 1
+        yield "active", {}
+        yield "event", {"eventId": "once"}
+        yield "terminated", {"error": {"code": -32023}}
+    async def admit(name, route, frame):
+        attempts.append(frame["eventId"])
+        if len(attempts) == 1:
+            raise ConnectionError("temporary outage")
+    monkeypatch.setattr(delivery, "admit", admit)
+    wire = SimpleNamespace(types={"x": {}}, stream=stream)
+    await delivery._read(SimpleNamespace(session=SimpleNamespace(hermes_events=wire), _config={}), "r", route)
+    assert attempts == ["once", "once"] and len(streams) == 1

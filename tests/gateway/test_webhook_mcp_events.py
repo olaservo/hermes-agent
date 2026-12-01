@@ -204,3 +204,19 @@ async def test_coalesced_reader_waits_for_durable_gateway_receipt(home, monkeypa
         await admit(ROUTE, route, payload)
         assert events._load_state()[ROUTE]["admitted_ids"]
     adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [{}, {"cursor": None}, {"cursor": ""}])
+async def test_admitted_webhook_replaces_old_watermark(home, payload):
+    from tools.mcp import events
+    from gateway.platforms.webhook_mcp_events import checkpoint_admitted
+    route = {"mcp_event": {"name": "x", "server": "s", "arguments": {}}}
+    events._write_route(ROUTE, route)
+    events.store_cursor(ROUTE, "old")
+    await checkpoint_admitted(ROUTE, route, payload)
+    state = events._load_state()[ROUTE]
+    if payload.get("cursor") is None:
+        assert "cursor" not in state
+    else:
+        assert state["cursor"] == ""

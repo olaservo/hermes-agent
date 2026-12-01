@@ -333,3 +333,30 @@ class TestRefresh:
             await refresh
         asyncio.run(scenario())
         assert session.sent == [] and _routes(home) == {}
+
+
+def test_event_handler_rechecks_negotiation_on_dispatch(monkeypatch):
+    from tools.mcp import handlers, discovery
+    server = _server(SimpleNamespace(protocol_version="2026-07-28"))
+    server.initialize_result = SimpleNamespace(capabilities=SimpleNamespace(extensions={events.EXTENSION: {}}))
+    monkeypatch.setattr(discovery, "_get_connected_server_for_call", lambda _: server)
+    def dispatch(name, server, op, call, *args):
+        server.session = SimpleNamespace(protocol_version="2026-07-28")
+        server.initialize_result.capabilities.extensions = {}
+        return asyncio.run(call())
+    monkeypatch.setattr(handlers, "_dispatch", dispatch)
+    result = events._make_list_event_types_handler("ambush", 1)({})
+    assert "has not negotiated MCP Events" in result
+
+
+def test_session_owner_controls_resubscribe_and_unsubscribe(home, monkeypatch):
+    async def descriptors(session):
+        return [{"name": "feed.emission.created", "delivery": ["push"]}], None
+    monkeypatch.setattr(events, "_descriptors", descriptors)
+    assert "subscribed" in _subscribe(None, deliver="session", _session_key="alice")
+    assert "error" in _subscribe(None, deliver="session", _session_key="bob")
+    assert "error" in _subscribe(None, deliver="log", _session_key="bob")
+    args = {"name": "feed.emission.created", "arguments": ARGS}
+    assert "error" in asyncio.run(events._unsubscribe_event(None, {**args, "_session_key": "bob"}, "ambush"))
+    assert next(iter(_routes(home).values()))["mcp_event"]["session_key"] == "alice"
+    assert "unsubscribed" in asyncio.run(events._unsubscribe_event(None, {**args, "_session_key": "alice"}, "ambush"))

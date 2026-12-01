@@ -60,7 +60,7 @@ def mcp_event_delivery_id(route_config: dict, payload: Any, webhook_id: Optional
     return f"mcp-event:{event_id}" if isinstance(event_id, str) and event_id else None
 
 
-def _store_cursor(route_name: str, cursor: str) -> None:
+def _store_cursor(route_name: str, cursor: Optional[str]) -> None:
     # Subscription state lives beside the route, never in it: an admitted run's reply is checked against
     # a digest of the route config, so a cursor written there would strand every run still in flight.
     from tools.mcp.events import store_cursor
@@ -97,7 +97,7 @@ async def _terminated(adapter, route_name: str, route_config: dict, payload: dic
 
 async def _gap(adapter, route_name: str, route_config: dict, payload: dict, profile) -> Any:
     cursor = payload.get("cursor")
-    if isinstance(cursor, str) and cursor:
+    if cursor is None or isinstance(cursor, str):
         await asyncio.to_thread(_store_cursor, route_name, cursor)
     logger.warning("[webhook] MCP event route %s: the server skipped events (gap); resuming from a fresh cursor",
                    route_name)
@@ -126,5 +126,8 @@ async def handle_mcp_event_control(adapter, route_name: str, route_config: dict,
 
 
 async def checkpoint_admitted(route_name, route_config, payload):
-    if _mcp_event(route_config) and isinstance(payload, dict) and isinstance(payload.get("cursor"), str):
-        await asyncio.to_thread(_store_cursor, route_name, payload["cursor"])
+    event = _mcp_event(route_config)
+    if event and event.get("mode", "webhook") == "webhook" and isinstance(payload, dict):
+        cursor = payload.get("cursor")
+        if cursor is None or isinstance(cursor, str):
+            await asyncio.to_thread(_store_cursor, route_name, cursor)

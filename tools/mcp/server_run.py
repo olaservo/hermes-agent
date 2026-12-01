@@ -300,6 +300,7 @@ class MCPServerRunMixin:
             # _ready was ever set and for OAuth servers (a token-less probe sees HTML/401).
             from tools.mcp.liveness import liveness_for
             if (config.get("transport") != "sse" and not config.get("skip_preflight")
+                    and not self._discover_first()  # Discovery itself probes the endpoint without a legacy POST.
                     and liveness_for(self.name).kind != "server_json"
                     and not self._ready.is_set() and self._auth_type != "oauth"):
                 await self._preflight_content_type(

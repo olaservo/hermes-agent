@@ -204,12 +204,16 @@ class MCPServerTransportMixin:
             EventWire(session, stdio=bool(self._config.get("command")))
         return session
 
+    def _discover_first(self) -> bool:
+        mode = str(self._config.get("protocol", "auto")).lower().strip()
+        return mode in ("stateless", "modern", "2026-07-28") or (mode == "auto" and _events.events_enabled(self._config))
+
     async def _negotiate_session(self, session, connect_timeout: float):
         """Negotiate the protocol era (``initialize`` vs ``server/discover``; both expose
         ``.capabilities``). ``auto`` tries the legacy handshake FIRST, falling back to discover only
         on a modern-only signal (-32022 / initialize -32601) — the reverse of the SDK's discover-first
         mode, so handshake-era servers pay zero extra round-trips. ``stateless`` probes discover first
-        (one legacy retry on any error); ``legacy`` is handshake only. A TIMEOUT never falls back."""
+        (with transport-specific legacy fallback); ``legacy`` is handshake only."""
         def call(method: str):
             return asyncio.wait_for(getattr(session, method)(), timeout=connect_timeout)
 
@@ -235,13 +239,23 @@ class MCPServerTransportMixin:
                     return await asyncio.wait_for(self._complete_handshake_at_offered_version(session),
                                                   timeout=connect_timeout)
         mode = str((self._config or {}).get("protocol", "auto")).lower().strip()
-        if mode == "auto" and _events.events_enabled(self._config) and hasattr(session, "discover"):
-            return await attempt("discover", "initialize", lambda exc: getattr(exc, "code", None) in (-32601, -32022),
-                                 "MCP server '%s': Events discovery unsupported (%s); trying initialize")
-        if mode in ("stateless", "modern", "2026-07-28"):
-            return await attempt("discover", "initialize", lambda exc: True,
-                                 "MCP server '%s': server/discover rejected (%s) despite "
-                                 "protocol=%s — falling back to the legacy handshake", mode)
+        if self._discover_first() and hasattr(session, "discover"):
+            try:
+                return await call("discover")
+            except Exception as exc:
+                code = getattr(getattr(exc, "error", exc), "code", None)
+                # discover() already retried any mutually supported modern version.
+                if code in (-32020, -32021, -32022, -32023, -32024, -32025, -32026):
+                    raise
+                if self._is_http():
+                    status = self._http_rejection.get("status")
+                    opaque = code == -32603 and "server returned an error response" in str(exc).lower()
+                    if code != -32601 and not (opaque and status in (400, 404, 405)):
+                        raise
+                elif code is None and not isinstance(exc, asyncio.TimeoutError):
+                    raise
+                logger.info("MCP server '%s': discovery unavailable (%s); trying initialize", self.name, exc)
+            return await call("initialize")
         if mode in ("legacy", "handshake"):
             return await call("initialize")
         if mode != "auto":

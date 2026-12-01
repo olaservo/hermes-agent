@@ -44,7 +44,8 @@ async def admit(route_name, route, payload):
         values = {**occurrence, "data": render_occurrence_data(occurrence)}
         message = re.sub(r"\{(eventId|timestamp|data)\}", lambda match: str(values[match[1]]), route["prompt"])
         process_registry.completion_queue.put({"type": "mcp_event", "message": message,
-            "session_key": route["mcp_event"]["session_key"], "session_id": route_name, "event_id": event_id})
+            "session_key": route["mcp_event"]["session_key"],
+            "parent_session_id": route["mcp_event"].get("parent_session_id"), "session_id": route_name, "event_id": event_id})
         return
     status = await _gateway_delivery(route_name, route, occurrence, event_id)
     if route.get("coalesce") and status in ("coalesced", "duplicate"):
@@ -86,7 +87,8 @@ async def finish(route_name, route, error):
         from tools.process_registry import process_registry
         process_registry.completion_queue.put({
             "type": "mcp_event", "message": f"MCP event subscription {route_name} ended (code {error.get('code')}).",
-            "session_key": route["mcp_event"]["session_key"], "session_id": route_name, "event_id": "terminated",
+            "session_key": route["mcp_event"]["session_key"],
+            "parent_session_id": route["mcp_event"].get("parent_session_id"), "session_id": route_name, "event_id": "terminated",
         })
     elif route.get("deliver", "log") != "log":
         # The normal signed control path both removes the route and notifies its destination.

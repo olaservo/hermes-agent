@@ -433,6 +433,8 @@ async def _subscribe_event(session, args: dict, server_name: str) -> dict:
     session_target = args.get("deliver") == "session"
     if session_target and (mode == "webhook" or not args.get("_session_key")):
         return {"error": "Session delivery needs push or poll and an active CLI or TUI session"}
+    if session_target and args["_session_key"].startswith("agent:") and not args.get("_parent_session_id"):
+        return {"error": "Gateway session delivery needs the subscribing conversation ID"}
     deliver_extra = {"chat_id": args["deliver_chat_id"]} if args.get("deliver_chat_id") else {}
     # The route is the subscription's fixed contract: an admitted run's reply is checked against a digest
     # of it, so nothing that changes while the subscription lives (grant, cursor) is stored here, and an
@@ -449,6 +451,8 @@ async def _subscribe_event(session, args: dict, server_name: str) -> dict:
         route["mcp_event"]["mode"] = mode
         if session_target:
             route["mcp_event"].update(process=event_delivery.PROCESS_ID, session_key=args["_session_key"])
+            if args.get("_parent_session_id"):
+                route["mcp_event"]["parent_session_id"] = args["_parent_session_id"]
     # MCP servers sign with Standard Webhooks, so a new route is pinned to the timestamp-bound family; an
     # existing route keeps its pin or its absence, so a resubscribe still republishes identical bytes.
     if existing is None:
@@ -558,6 +562,8 @@ def _make_events_handler(op: str, label: str, rpc, *, needs_name: bool = True, n
                 from tools.approval_context import get_current_session_key
                 args = {**args, "_session_key": get_current_session_key("")}
             if needs_consent:
+                from gateway.session_context import get_session_env
+                args["_parent_session_id"] = get_session_env("HERMES_SESSION_ID", "")
                 if invalid := _subscribe_args_error(args):
                     return tool_error(invalid)
                 if error := _consent_error(server_name, args):

@@ -10,10 +10,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from tools import mcp_tool as core
-from tools import mcp_tool_skill_loading as loading
-from tools.mcp_tool_registration import _register_server_tools, _select_utility_schemas
-from tools.mcp_tool_skills import EXTENSION, SkillVerificationError, parse_entry, read_verified
+from tools.mcp import client as core
+from tools.mcp import skill_loading as loading
+from tools.mcp.registration import _register_server_tools, _select_utility_schemas
+from tools.mcp.skills import EXTENSION, SkillVerificationError, parse_entry, read_verified
 from tools.registry import registry
 
 URI = "skill://review/SKILL.md"
@@ -55,7 +55,8 @@ class RemoteSession:
 
 @pytest.fixture
 def connected(tmp_path, monkeypatch):
-    from tools import approval_prompt, mcp_tool_loop
+    from tools import approval_prompt
+    from tools.mcp import loop
     from tools.approval_context import _approval_session_key
     token = _approval_session_key.set("skills-conversation")
     loading.clear_session("skills-conversation")
@@ -66,7 +67,7 @@ def connected(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "_servers", {"docs": server})
     monkeypatch.setattr(core, "_server_scope_keys", {})
     monkeypatch.setattr(core, "_server_tool_scopes", {})
-    monkeypatch.setattr(mcp_tool_loop, "_run_on_mcp_loop", lambda factory, **kw: asyncio.run(factory()))
+    monkeypatch.setattr(loop, "_run_on_mcp_loop", lambda factory, **kw: asyncio.run(factory()))
     consent = Mock(return_value="accept")
     monkeypatch.setattr(approval_prompt, "request_elicitation_consent", consent)
     names = _register_server_tools("docs", server, {})
@@ -268,7 +269,7 @@ def test_only_advertised_enabled_skills_get_utilities(resources, extensions, con
 
 @pytest.mark.parametrize("family", ["skills", "resources", "prompts"])
 def test_disabling_utility_family_invalidates_lazy_schema_cache(connected, family):
-    from tools.mcp_schema_cache import config_fingerprint, get_cached_entry
+    from tools.mcp.schema_cache import config_fingerprint, get_cached_entry
     assert get_cached_entry("docs", config_fingerprint({})) is not None
     assert get_cached_entry("docs", config_fingerprint({"tools": {family: False}})) is None
 

@@ -26,7 +26,7 @@ def _cache_path() -> Path:
 
 def config_fingerprint(config: dict) -> str:
     """Stable hash of the connection-defining parts of an MCP server config."""
-    from tools.mcp_tool_common import _parse_boolish
+    from tools.mcp.common import _parse_boolish
     tools_filter = config.get("tools") or {}
     payload = {
         "command": config.get("command"),

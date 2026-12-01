@@ -8,8 +8,8 @@ from unittest.mock import Mock
 from tools import approval_prompt
 from tools.approval import clear_session
 from tools.approval_context import _approval_session_key
-from tools.mcp_tool_discovery import register_mcp_servers
-from tools.mcp_tool_lifecycle import shutdown_mcp_servers
+from tools.mcp.discovery import register_mcp_servers
+from tools.mcp.lifecycle import shutdown_mcp_servers
 from tools.registry import registry
 
 

@@ -9,10 +9,10 @@ import logging
 import threading
 
 from hermes_constants import hermes_home_key
-from tools.mcp_tool_skills import SkillEntry, SkillVerificationError, parse_entry, read_verified, send, supports_skills
+from tools.mcp.skills import SkillEntry, SkillVerificationError, parse_entry, read_verified, send, supports_skills
 from tools.registry import tool_error
 
-logger = logging.getLogger("tools.mcp_tool")
+logger = logging.getLogger("tools.mcp.client")
 _lock = threading.RLock()
 # (profile, conversation, host-assigned server label, resolved connection identity, URI, revision)
 _held: dict[tuple, SkillEntry] = {}
@@ -37,7 +37,7 @@ def clear_session(session_key: str) -> None:
 
 
 def _identity(server) -> str:
-    from tools.mcp_schema_cache import config_fingerprint
+    from tools.mcp.schema_cache import config_fingerprint
     return getattr(server, "_resolved_identity", None) or config_fingerprint(server._config)
 
 
@@ -87,7 +87,7 @@ def _cross_read_gate(server_name: str, uri: str) -> str | None:
 
 
 def _run(server, op: str, rpc) -> dict:
-    from tools import mcp_tool_handlers as handlers
+    from tools.mcp import handlers as handlers
 
     async def call():
         async with server._rpc_lock:
@@ -101,7 +101,7 @@ def _run(server, op: str, rpc) -> dict:
 
 
 async def _list(session, server_name: str) -> dict:
-    from tools.mcp_tool import _MCP_LIST_MAX_PAGES
+    from tools.mcp.client import _MCP_LIST_MAX_PAGES
     entries, cursors, params = [], set(), {}
     for _ in range(_MCP_LIST_MAX_PAGES):
         result = await send(session, "skills/list", params)
@@ -220,7 +220,7 @@ def _view(server, args: dict) -> dict:
 def _make_handler(operation: str):
     def factory(server_name: str, tool_timeout: float):
         def handler(args: dict, **kwargs) -> str:
-            from tools.mcp_tool_discovery import _get_connected_server_for_call
+            from tools.mcp.discovery import _get_connected_server_for_call
             server = _get_connected_server_for_call(server_name)
             if not server or not server.session:
                 return tool_error(f"MCP server '{server_name}' is not connected")

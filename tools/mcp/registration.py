@@ -14,8 +14,8 @@ from tools.mcp.common import _parse_boolish, _core, _resolve_tool_timeout, mcp_f
 from tools.mcp import config as _config
 from tools.mcp import events as _events
 from tools.mcp import handlers as _handlers
-from tools import mcp_tool_skill_loading as _skills
-from tools.mcp_tool_skills import supports_skills
+from tools.mcp import skill_loading as _skills
+from tools.mcp.skills import supports_skills
 from tools.mcp import schema as _schema
 from tools.mcp.handlers import (
     _make_check_fn, _make_get_prompt_handler, _make_list_prompts_handler,

@@ -210,7 +210,9 @@ def _refresh_due_at(state: dict) -> float:
         expires = datetime.fromisoformat(str(refresh_before)).timestamp()
     except ValueError:
         return 0.0
-    return min(granted_at + (expires - granted_at) * _REFRESH_AT_FRACTION, expires - 60)
+    lifetime = expires - granted_at
+    margin = min(60, lifetime / 2)
+    return min(granted_at + lifetime * _REFRESH_AT_FRACTION, expires - margin)
 
 
 _ANY_ROUTE = object()
@@ -310,7 +312,7 @@ async def refresh_server_subscriptions(server, *, force: bool,
                 if error and error["code"] in _TERMINAL_REFRESH_CODES:
                     logger.warning("MCP server '%s': event subscription %s refused by the server (%s); removing it",
                                    server.name, route_name, error)
-                    await asyncio.to_thread(_write_route, route_name, None)
+                    await asyncio.to_thread(_write_route, route_name, None, expected=route)
                     failures.pop(route_name, None)
                     continue
                 count = failures.get(route_name, (0, 0.0))[0] + 1
@@ -343,7 +345,8 @@ async def run_refresh_loop(server) -> None:
                                exc_info=True)
                 next_due = time.time() + _REFRESH_MIN_SLEEP_S
             force = False
-            delay = min(_REFRESH_MAX_SLEEP_S, max(_REFRESH_MIN_SLEEP_S, next_due - time.time()))
+            remaining = next_due - time.time()
+            delay = min(_REFRESH_MAX_SLEEP_S, remaining) if remaining > 0 else _REFRESH_MIN_SLEEP_S
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(wake.wait(), timeout=delay)
     finally:
@@ -369,30 +372,33 @@ async def _descriptors(session):
     from tools.mcp.event_wire import validated_types
     events, cursor, pages = [], None, 0
     while True:
-        result = await _send(session, "events/list", {"cursor": cursor} if cursor else {})
+        result = await _send(session, "events/list", {"cursor": cursor} if cursor is not None else {})
         pages += 1
         events.extend(validated_types(result.get("events") or []))
         cursor = result.get("nextCursor")
-        if not cursor or pages >= _MAX_LIST_PAGES:
+        if cursor is None or pages >= _MAX_LIST_PAGES:
             break
     wire = getattr(session, "hermes_events", None)
     if wire:
         wire.types = {event["name"]: event for event in events}
-        wire.truncated = bool(cursor)
+        wire.truncated = cursor is not None
     return events, cursor
 
 
 async def _list_event_types(session, args: dict, server_name: str) -> dict:
     events, cursor = await _descriptors(session)
+    from tools.mcp.event_delivery import PROCESS_ID
     routes = await asyncio.to_thread(_load_routes, server_name)
     states = await asyncio.to_thread(_load_state)
     subscribed = [{"name": r["mcp_event"]["name"], "arguments": r["mcp_event"]["arguments"],
                    "delivery": r["mcp_event"].get("mode", "webhook"),
                    "deliver": r.get("deliver", "log"), "refreshBefore": states.get(n, {}).get("refresh_before"),
+                   **({"needsResubscribe": True} if r.get("deliver") == "session"
+                      and r["mcp_event"].get("process") != PROCESS_ID else {}),
                    **({"enabled": False} if r.get("enabled", True) is False else {})}
                   for n, r in routes.items()]
     listed = {"events": events, "subscriptions": subscribed}
-    if cursor:
+    if cursor is not None:
         listed["truncated"] = (f"The server has more than {_MAX_LIST_PAGES} pages of event types; "
                                f"these are the first {len(events)}.")
     return listed
@@ -403,7 +409,12 @@ def _owner_conflict(route: dict, args: dict, *, subscribing: bool = False) -> bo
     if route.get("deliver") != "session":
         return subscribing and args.get("deliver") == "session"
     event = route["mcp_event"]
-    return (event.get("process") != PROCESS_ID or event.get("session_key") != args.get("_session_key")
+    parent = event.get("parent_session_id")
+    if event.get("session_key") != args.get("_session_key") or (parent and parent != args.get("_parent_session_id")):
+        return True
+    # A resumed gateway conversation can reclaim its own reader after a process restart.
+    # Older routes without a physical conversation ID still require the original process.
+    return ((event.get("process") != PROCESS_ID and not parent)
             or (subscribing and args.get("deliver") != "session"))
 
 
@@ -501,10 +512,10 @@ async def _unsubscribe_event(session, args: dict, server_name: str) -> dict:
         error = _mcp_error(exc)
         if error is None:
             raise
-        # NotFound means the server already dropped it; anything else is reported but the route still goes.
         if error["code"] != _NOT_FOUND:
-            logger.warning("MCP server '%s': events/unsubscribe for %s failed: %s", server_name, route_name, error)
-    await asyncio.to_thread(_write_route, route_name, None)
+            return {"error": error}
+    if not await asyncio.to_thread(_write_route, route_name, None, expected=route):
+        return {"error": "Subscription changed while unsubscribing"}
     return {"unsubscribed": {"name": args["name"], "arguments": arguments}}
 
 
@@ -560,10 +571,10 @@ def _make_events_handler(op: str, label: str, rpc, *, needs_name: bool = True, n
                 return tool_error("Server has not negotiated MCP Events")
             if needs_consent or op == "events/unsubscribe":
                 from tools.approval_context import get_current_session_key
-                args = {**args, "_session_key": get_current_session_key("")}
-            if needs_consent:
                 from gateway.session_context import get_session_env
-                args["_parent_session_id"] = get_session_env("HERMES_SESSION_ID", "")
+                args = {**args, "_session_key": get_current_session_key(""),
+                        "_parent_session_id": get_session_env("HERMES_SESSION_ID", "")}
+            if needs_consent:
                 if invalid := _subscribe_args_error(args):
                     return tool_error(invalid)
                 if error := _consent_error(server_name, args):

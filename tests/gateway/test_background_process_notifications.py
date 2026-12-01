@@ -899,6 +899,9 @@ async def test_idle_gateway_routes_subscribed_mcp_event_and_preserves_cli_notice
     wake = adapter.handle_message.await_args.args[0]
     assert wake.internal and wake.source.chat_id == "123" and event["message"] in wake.text
     assert runner._completion_delivery_identity(event) == ("mcp_event", "forge-move-route", "move-1")
+    occurrence = {**event, "event_id": "terminated"}
+    control = {**occurrence, "subscription_ended": True}
+    assert runner._completion_delivery_identity(control) != runner._completion_delivery_identity(occurrence)
     local = _watch_notification_metadata(event, SimpleNamespace(platform=Platform.LOCAL))
     assert local["display_kind"] == "internal_notification"
     assert notices.get_nowait() is cli_event and notices.empty()

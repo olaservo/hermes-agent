@@ -1122,7 +1122,7 @@ webhook when a public HTTPS callback is configured, then push, then poll.
 
 For push or poll in a CLI or TUI session, use `deliver: session` to enqueue the event in the
 originating session. The queue is in memory. These subscriptions are tied to the process that
-created them. Subscribe again after restarting it. For gateway destinations such as `log` or
+created them. After a restart, resume the owning conversation and subscribe again to routes marked `needsResubscribe` in `list_event_types`. For gateway destinations such as `log` or
 `telegram`, run the webhook platform on the local loopback interface. Push and poll submit
 signed occurrences to this listener. Only webhook delivery requires the externally reachable
 `platforms.webhook.extra.public_url`.

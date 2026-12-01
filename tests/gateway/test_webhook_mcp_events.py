@@ -1,6 +1,6 @@
 """Webhook deliveries on MCP event routes: the signed verification challenge is echoed without an
 agent run, control envelopes update or drop the route, and an occurrence is deduplicated by its
-``eventId`` rather than the per-attempt ``webhook-id``."""
+stable Standard Webhooks delivery ID."""
 
 import base64
 import hashlib
@@ -34,8 +34,8 @@ def _routes(home):
     return json.loads((home / "webhook_subscriptions.json").read_text())
 
 
-def _headers(body: bytes, secret: str = SECRET) -> dict:
-    msg_id, timestamp = f"msg_{uuid.uuid4().hex}", str(int(time.time()))
+def _headers(body: bytes, secret: str = SECRET, msg_id=None) -> dict:
+    msg_id, timestamp = msg_id or f"msg_{uuid.uuid4().hex}", str(int(time.time()))
     key = base64.b64decode(secret.removeprefix("whsec_"))
     digest = hmac.new(key, f"{msg_id}.{timestamp}.".encode() + body, hashlib.sha256).digest()
     return {"webhook-id": msg_id, "webhook-timestamp": timestamp,
@@ -51,9 +51,9 @@ def _app(adapter):
     return app
 
 
-async def _post(cli, payload, secret=SECRET):
+async def _post(cli, payload, secret=SECRET, msg_id=None):
     body = json.dumps(payload).encode()
-    return await cli.post(f"/webhooks/{ROUTE}", data=body, headers=_headers(body, secret))
+    return await cli.post(f"/webhooks/{ROUTE}", data=body, headers=_headers(body, secret, msg_id))
 
 
 def _adapter():
@@ -75,13 +75,13 @@ async def test_verification_challenge_is_echoed_without_a_run(home):
 
 
 @pytest.mark.asyncio
-async def test_occurrence_runs_once_per_event_id(home):
+async def test_occurrence_runs_once_per_webhook_id(home):
     adapter = _adapter()
     occurrence = {"eventId": "e-1", "name": "feed.emission.created", "timestamp": "2026-10-16T00:00:00Z",
                   "data": {"feed_id": "f-1"}, "cursor": None}
     async with TestClient(TestServer(_app(adapter))) as cli:
-        first = await _post(cli, occurrence)
-        retry = await _post(cli, occurrence)  # same event, new webhook-id
+        first = await _post(cli, occurrence, msg_id="retry-me")
+        retry = await _post(cli, occurrence, msg_id="retry-me")
         assert first.status == 202
         assert retry.status == 200 and (await retry.json())["status"] == "duplicate"
     adapter.handle_message.assert_awaited_once()
@@ -122,7 +122,7 @@ async def test_subscription_state_changes_do_not_strand_an_admitted_run(home):
     adapter = _adapter()
     occurrence = {"name": "feed.emission.created", "timestamp": "2026-10-16T00:00:00Z", "data": {"feed_id": "f-1"}}
     async with TestClient(TestServer(_app(adapter))) as cli:
-        assert (await _post(cli, {**occurrence, "eventId": "e-1", "cursor": "c-1"})).status == 202
+        assert (await _post(cli, {**occurrence, "eventId": "e-1", "cursor": "c-1"}, msg_id="first")).status == 202
         chat_id = adapter.handle_message.await_args_list[0].args[0].source.chat_id
         destination = retained_destination(adapter, chat_id)
         assert (await _post(cli, {**occurrence, "eventId": "e-2", "cursor": "c-2"})).status == 202
@@ -130,7 +130,7 @@ async def test_subscription_state_changes_do_not_strand_an_admitted_run(home):
         events._store_grant(ROUTE, {"id": "sub_1", "refreshBefore": "2026-10-17T00:00:00Z", "cursor": "c-4"},
                             "https://hermes.example.com/webhooks/" + ROUTE)
         assert retained_destination(adapter, chat_id) == destination
-        retry = await _post(cli, {**occurrence, "eventId": "e-1", "cursor": "c-4"})  # watermark moved on
+        retry = await _post(cli, {**occurrence, "eventId": "e-1", "cursor": "c-4"}, msg_id="first")  # watermark moved on
         assert retry.status == 200 and (await retry.json())["status"] == "duplicate"
     assert _routes(home)[ROUTE] == routes[ROUTE]
 
@@ -165,3 +165,58 @@ async def test_the_event_payload_reaches_the_prompt_whole(home):
     assert text in big and big.endswith("Explain it.")
     assert '"note": "{eventId}"' in big  # payload text is never read as a placeholder
     assert "truncated" in huge and len(huge) < 40_000
+
+@pytest.mark.asyncio
+async def test_poll_push_relay_uses_gateway_admission(home, monkeypatch):
+    from tools.mcp.event_delivery import admit
+    route = _routes(home)[ROUTE]
+    adapter = _adapter()
+    payload = {"name": "feed.emission.created", "eventId": "once", "timestamp": "now", "data": {"feed_id": "1"}}
+    async with TestClient(TestServer(_app(adapter))) as client:
+        monkeypatch.setattr("hermes_cli.webhook._get_webhook_config", lambda: {"extra": {"port": client.port}})
+        await admit(ROUTE, route, payload)
+        await admit(ROUTE, route, payload)
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_refused_admission_does_not_advance_webhook_cursor(home):
+    from tools.mcp.events import _load_state
+    adapter = _adapter()
+    adapter._admit_agent_run = AsyncMock(return_value=None)
+    async with TestClient(TestServer(_app(adapter))) as client:
+        response = await _post(client, {"eventId": "pending", "data": {}, "cursor": "unadmitted"})
+        assert response.status == 503
+    assert ROUTE not in _load_state()
+
+@pytest.mark.asyncio
+async def test_coalesced_reader_waits_for_durable_gateway_receipt(home, monkeypatch):
+    from tools.mcp import events
+    from tools.mcp.event_delivery import admit
+    route = _routes(home)[ROUTE]
+    route["mcp_event"]["mode"] = "push"
+    route["coalesce"] = {"key": "data.feed_id", "window_seconds": 0.01, "max_wait_seconds": 1}
+    events._write_route(ROUTE, route)
+    adapter = _adapter()
+    payload = {"name": "feed.emission.created", "eventId": "grouped", "timestamp": "now", "data": {"feed_id": "1"}}
+    async with TestClient(TestServer(_app(adapter))) as client:
+        monkeypatch.setattr("hermes_cli.webhook._get_webhook_config", lambda: {"extra": {"port": client.port}})
+        await admit(ROUTE, route, payload)
+        assert events._load_state()[ROUTE]["admitted_ids"]
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [{}, {"cursor": None}, {"cursor": ""}])
+async def test_admitted_webhook_replaces_old_watermark(home, payload):
+    from tools.mcp import events
+    from gateway.platforms.webhook_mcp_events import checkpoint_admitted
+    route = {"mcp_event": {"name": "x", "server": "s", "arguments": {}}}
+    events._write_route(ROUTE, route)
+    events.store_cursor(ROUTE, "old")
+    await checkpoint_admitted(ROUTE, route, payload)
+    state = events._load_state()[ROUTE]
+    if payload.get("cursor") is None:
+        assert "cursor" not in state
+    else:
+        assert state["cursor"] == ""

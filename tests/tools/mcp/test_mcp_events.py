@@ -59,6 +59,8 @@ class FakeSession:
         self.sent, self._replies = [], list(replies)
 
     async def send_request(self, request, result_type):
+        if request.method == "events/list":
+            return {"events": [{"name": "feed.emission.created", "delivery": ["webhook"]}]}
         self.sent.append(request.model_dump(by_alias=True, mode="json", exclude_none=True))
         reply = self._replies.pop(0)
         if isinstance(reply, BaseException):
@@ -77,8 +79,8 @@ def _subscribe(session, **extra):
 
 class TestUtilitySelection:
     def _keys(self, config):
-        server = SimpleNamespace(initialize_result=SimpleNamespace(
-            capabilities=SimpleNamespace(tools=SimpleNamespace(), resources=None, prompts=None)))
+        server = SimpleNamespace(session=SimpleNamespace(protocol_version="2026-07-28"), initialize_result=SimpleNamespace(
+            capabilities=SimpleNamespace(extensions={events.EXTENSION: {}}, tools=SimpleNamespace(), resources=None, prompts=None)))
         return {entry["handler_key"] for entry in _select_utility_schemas("ambush", server, config)}
 
     def test_event_tools_need_the_opt_in(self):
@@ -331,3 +333,94 @@ class TestRefresh:
             await refresh
         asyncio.run(scenario())
         assert session.sent == [] and _routes(home) == {}
+
+
+def test_event_handler_rechecks_negotiation_on_dispatch(monkeypatch):
+    from tools.mcp import handlers, discovery
+    server = _server(SimpleNamespace(protocol_version="2026-07-28"))
+    server.initialize_result = SimpleNamespace(capabilities=SimpleNamespace(extensions={events.EXTENSION: {}}))
+    monkeypatch.setattr(discovery, "_get_connected_server_for_call", lambda _: server)
+    def dispatch(name, server, op, call, *args):
+        server.session = SimpleNamespace(protocol_version="2026-07-28")
+        server.initialize_result.capabilities.extensions = {}
+        return asyncio.run(call())
+    monkeypatch.setattr(handlers, "_dispatch", dispatch)
+    result = events._make_list_event_types_handler("ambush", 1)({})
+    assert "has not negotiated MCP Events" in result
+
+
+def test_session_owner_controls_resubscribe_and_unsubscribe(home, monkeypatch):
+    async def descriptors(session):
+        return [{"name": "feed.emission.created", "delivery": ["push"]}], None
+    monkeypatch.setattr(events, "_descriptors", descriptors)
+    assert "subscribed" in _subscribe(None, deliver="session", _session_key="alice")
+    assert "error" in _subscribe(None, deliver="session", _session_key="bob")
+    assert "error" in _subscribe(None, deliver="log", _session_key="bob")
+    args = {"name": "feed.emission.created", "arguments": ARGS}
+    assert "error" in asyncio.run(events._unsubscribe_event(None, {**args, "_session_key": "bob"}, "ambush"))
+    assert next(iter(_routes(home).values()))["mcp_event"]["session_key"] == "alice"
+    assert "unsubscribed" in asyncio.run(events._unsubscribe_event(None, {**args, "_session_key": "alice"}, "ambush"))
+
+
+def test_listing_follows_empty_opaque_cursor(home):
+    calls = []
+
+    class Pages:
+        async def send_request(self, request, result_type):
+            calls.append(request.params)
+            return {"events": [], "nextCursor": ""} if len(calls) == 1 else {"events": [{"name": "last"}]}
+
+    result = asyncio.run(events._list_event_types(Pages(), {}, "ambush"))
+    assert calls == [{}, {"cursor": ""}]
+    assert result["events"] == [{"name": "last"}]
+
+
+def test_failed_webhook_unsubscribe_can_be_retried(home):
+    _subscribe(FakeSession(_grant()))
+    routes, state = _routes(home), _state(home)
+    args = {"name": "feed.emission.created", "arguments": ARGS}
+    session = FakeSession(MCPError(-32603, "temporarily unavailable"), {})
+    result = asyncio.run(events._unsubscribe_event(session, args, "ambush"))
+    assert result["error"]["code"] == -32603
+    assert (_routes(home), _state(home)) == (routes, state)
+    assert "unsubscribed" in asyncio.run(events._unsubscribe_event(session, args, "ambush"))
+    assert not _routes(home)
+
+
+@pytest.mark.asyncio
+async def test_short_refresh_grant_wakes_before_expiry(monkeypatch):
+    now = time.time()
+    state = {"granted_at": now, "refresh_before": datetime.fromtimestamp(now + 10, UTC).isoformat()}
+    deadline = events._refresh_due_at(state)
+    assert now < deadline < now + 10
+
+    async def refresh(*args, **kwargs):
+        return deadline
+
+    async def wait(coro, timeout):
+        coro.close()
+        assert 0 < timeout < 10
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(events, "refresh_server_subscriptions", refresh)
+    monkeypatch.setattr(asyncio, "wait_for", wait)
+    with pytest.raises(asyncio.CancelledError):
+        await events.run_refresh_loop(_server(FakeSession()))
+
+
+def test_gateway_restart_only_resumes_same_physical_conversation(home, monkeypatch):
+    from tools.mcp import event_delivery
+
+    async def descriptors(session):
+        return [{"name": "feed.emission.created", "delivery": ["push"]}], None
+
+    monkeypatch.setattr(events, "_descriptors", descriptors)
+    args = {"deliver": "session", "_session_key": "agent:forge", "_parent_session_id": "game"}
+    assert "subscribed" in _subscribe(None, **args)
+    monkeypatch.setattr(event_delivery, "PROCESS_ID", "new-process")
+    listing = asyncio.run(events._list_event_types(None, {}, "ambush"))
+    assert listing["subscriptions"][0]["needsResubscribe"]
+    assert "error" in _subscribe(None, **{**args, "_parent_session_id": "other-game"})
+    assert "subscribed" in _subscribe(None, **args)
+    listing = asyncio.run(events._list_event_types(None, {}, "ambush"))
+    assert "needsResubscribe" not in listing["subscriptions"][0]

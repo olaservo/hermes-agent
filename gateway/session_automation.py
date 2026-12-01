@@ -583,7 +583,7 @@ def snapshot_automation(authority, adapter, event, identity):
 # ``[type, producer id, incarnation]``) names the turn's ``turn_origin()``.
 _IDENTITY_ORIGINS = {'async_delegation': 'delegation_result', 'completion': 'process_notification',
                      'watch_match': 'process_notification', 'watch_disabled': 'process_notification',
-                     'heartbeat': 'process_notification'}
+                     'heartbeat': 'process_notification', 'mcp_event': 'process_notification'}
 
 
 def _identity_origin(descriptor):

@@ -193,14 +193,27 @@ class MCPServerTransportMixin:
             from mcp.types import Implementation
             from hermes_cli.version_info import get_version_info
             kwargs["client_info"] = Implementation(name="hermes-agent", version=get_version_info().base_version)
+        if _events.events_enabled(self._config) and _core._client_session_accepts("extensions"):
+            kwargs["extensions"] = {_events.EXTENSION: {}}
         return kwargs
+
+    def _open_session(self, read, write):
+        session = _core.ClientSession(read, write, **self._session_kwargs())
+        if _events.events_enabled(self._config) and _core._client_session_accepts("extensions"):
+            from tools.mcp.event_wire import EventWire
+            EventWire(session, stdio=bool(self._config.get("command")))
+        return session
+
+    def _discover_first(self) -> bool:
+        mode = str(self._config.get("protocol", "auto")).lower().strip()
+        return mode in ("stateless", "modern", "2026-07-28") or (mode == "auto" and _events.events_enabled(self._config))
 
     async def _negotiate_session(self, session, connect_timeout: float):
         """Negotiate the protocol era (``initialize`` vs ``server/discover``; both expose
         ``.capabilities``). ``auto`` tries the legacy handshake FIRST, falling back to discover only
         on a modern-only signal (-32022 / initialize -32601) — the reverse of the SDK's discover-first
         mode, so handshake-era servers pay zero extra round-trips. ``stateless`` probes discover first
-        (one legacy retry on any error); ``legacy`` is handshake only. A TIMEOUT never falls back."""
+        (with transport-specific legacy fallback); ``legacy`` is handshake only."""
         def call(method: str):
             return asyncio.wait_for(getattr(session, method)(), timeout=connect_timeout)
 
@@ -226,10 +239,23 @@ class MCPServerTransportMixin:
                     return await asyncio.wait_for(self._complete_handshake_at_offered_version(session),
                                                   timeout=connect_timeout)
         mode = str((self._config or {}).get("protocol", "auto")).lower().strip()
-        if mode in ("stateless", "modern", "2026-07-28"):
-            return await attempt("discover", "initialize", lambda exc: True,
-                                 "MCP server '%s': server/discover rejected (%s) despite "
-                                 "protocol=%s — falling back to the legacy handshake", mode)
+        if self._discover_first() and hasattr(session, "discover"):
+            try:
+                return await call("discover")
+            except Exception as exc:
+                code = getattr(getattr(exc, "error", exc), "code", None)
+                # discover() already retried any mutually supported modern version.
+                if code in (-32020, -32021, -32022, -32023, -32024, -32025, -32026):
+                    raise
+                if self._is_http():
+                    status = self._http_rejection.get("status")
+                    opaque = code == -32603 and "server returned an error response" in str(exc).lower()
+                    if code != -32601 and not (opaque and status in (400, 404, 405)):
+                        raise
+                elif code is None and not isinstance(exc, asyncio.TimeoutError):
+                    raise
+                logger.info("MCP server '%s': discovery unavailable (%s); trying initialize", self.name, exc)
+            return await call("initialize")
         if mode in ("legacy", "handshake"):
             return await call("initialize")
         if mode != "auto":
@@ -269,6 +295,8 @@ class MCPServerTransportMixin:
         moments later, so only keepalive/tool-call success clears the reconnect budget."""
         self.initialize_result = await self._negotiate_session(session, connect_timeout)
         self.session = session
+        if _events.events_enabled(self._config) and _events.events_available(self):
+            session.hermes_events.configure_headers()
         if mark_lifecycle:
             self._mark_lifecycle_started()
         await self._discover_tools()
@@ -297,6 +325,7 @@ class MCPServerTransportMixin:
         finally:
             if events_task is not None:
                 events_task.cancel()
+                await asyncio.gather(events_task, return_exceptions=True)
         if label and reason == "reconnect":
             logger.info("MCP server '%s': reconnect requested — tearing down %s session", self.name, label)
         return reason
@@ -306,7 +335,7 @@ class MCPServerTransportMixin:
         not unpacked (mcp 1.x yields a 3-tuple, 2.x a pair); a TaskGroup drop maps to ``"reconnect"``."""
         try:
             async with transport_cm as _streams:
-                async with _core.ClientSession(_streams[0], _streams[1], **self._session_kwargs()) as session:
+                async with self._open_session(_streams[0], _streams[1]) as session:
                     return await self._serve_session(session, connect_timeout, label)
         except BaseExceptionGroup as _eg:
             return self._reconnect_or_reraise_group(_eg)
@@ -429,7 +458,7 @@ class MCPServerTransportMixin:
                 if new_pids:
                     self._track_spawned_children(new_pids)
                 self._stdio_child_pids = set(new_pids)  # so in-flight calls fail fast when the child dies
-                async with _core.ClientSession(read_stream, write_stream, **self._session_kwargs()) as session:
+                async with self._open_session(read_stream, write_stream) as session:
                     # Bound the handshake here (``connect_timeout`` only bounds the caller's ``.result()``):
                     # a server that never answers ``initialize`` would leak child + pipes per retry until EMFILE.
                     connect_timeout = float(config.get("connect_timeout", _core._DEFAULT_CONNECT_TIMEOUT))

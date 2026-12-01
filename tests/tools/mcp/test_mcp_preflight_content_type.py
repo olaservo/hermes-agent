@@ -394,3 +394,12 @@ def test_streamable_http_client_strips_credentials_on_redirect(monkeypatch):
 
         asyncio.run(_drive())
     assert "authorization" not in seen and "x-api-key" not in seen
+
+
+def test_events_discovery_runs_without_initialize_preflight(monkeypatch):
+    from tools.mcp.client import MCPServerTask
+    from tools.mcp import errors
+    monkeypatch.setattr(errors, "_validate_remote_mcp_url", lambda *_: None)
+    task = MCPServerTask("modern")
+    monkeypatch.setattr(task, "_preflight_content_type", lambda *a, **kw: pytest.fail("legacy preflight"))
+    assert asyncio.run(task._prepare_run({"url": "https://example.com/mcp", "events": True}))

@@ -185,3 +185,25 @@ class TestModernVersionEchoedToLegacyHandshake:
         with pytest.raises(_Err, match="Server returned an error response"):
             _run(_task()._negotiate_session(s, 5))
         assert s.calls == ["initialize", "discover"]
+
+
+@pytest.mark.parametrize("protocol", ["auto", "stateless"])
+@pytest.mark.parametrize("code", [-32020, -32021, -32022])
+def test_events_preserves_modern_discovery_errors(protocol, code):
+    task = _task(protocol)
+    task._config.update(events=True, url="https://example.com/mcp")
+    session = _Session(disc=_Err(code))
+    with pytest.raises(_Err):
+        _run(task._negotiate_session(session, 1))
+    assert session.calls == ["discover"]
+
+
+def test_events_plain_http_400_and_stdio_timeout_try_legacy():
+    task = _task()
+    task._config.update(events=True, url="https://example.com/mcp")
+    task._http_rejection["status"] = 400
+    session = _Session(init="legacy", disc=_Err(-32603, "Server returned an error response"))
+    assert _run(task._negotiate_session(session, 1)) == "legacy"
+    del task._config["url"]
+    session = _Session(init="legacy", disc=asyncio.TimeoutError())
+    assert _run(task._negotiate_session(session, 1)) == "legacy"

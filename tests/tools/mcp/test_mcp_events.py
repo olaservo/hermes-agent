@@ -59,6 +59,8 @@ class FakeSession:
         self.sent, self._replies = [], list(replies)
 
     async def send_request(self, request, result_type):
+        if request.method == "events/list":
+            return {"events": [{"name": "feed.emission.created", "delivery": ["webhook"]}]}
         self.sent.append(request.model_dump(by_alias=True, mode="json", exclude_none=True))
         reply = self._replies.pop(0)
         if isinstance(reply, BaseException):
@@ -77,8 +79,8 @@ def _subscribe(session, **extra):
 
 class TestUtilitySelection:
     def _keys(self, config):
-        server = SimpleNamespace(initialize_result=SimpleNamespace(
-            capabilities=SimpleNamespace(tools=SimpleNamespace(), resources=None, prompts=None)))
+        server = SimpleNamespace(session=SimpleNamespace(protocol_version="2026-07-28"), initialize_result=SimpleNamespace(
+            capabilities=SimpleNamespace(extensions={events.EXTENSION: {}}, tools=SimpleNamespace(), resources=None, prompts=None)))
         return {entry["handler_key"] for entry in _select_utility_schemas("ambush", server, config)}
 
     def test_event_tools_need_the_opt_in(self):

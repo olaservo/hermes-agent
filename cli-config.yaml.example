@@ -1706,12 +1706,14 @@ platform_toolsets:
 #       expose_client_tools: false # advertise extended sampling.tools capability
 #       log_level: "info"       # audit verbosity
 #
-# MCP events (experimental, webhook delivery) — opt-in per server. Adds the
-# list_event_types / subscribe_event / unsubscribe_event tools; needs
-# platforms.webhook.extra.public_url and a running gateway:
+# MCP Events (experimental). Enable the gateway webhook listener for event runs.
+# Push and poll use the local listener. Webhook delivery also requires an HTTPS
+# platforms.webhook.extra.public_url reachable from the MCP server.
 #   feeds:
 #     url: https://feeds.example.com/mcp
 #     events: true
+#     event_poll_floor_ms: 1000     # Minimum poll interval when the backlog is empty
+#     event_max_age_ms: 86400000   # Replay window on reconnect (one day)
 
 # =============================================================================
 # Text-to-Speech

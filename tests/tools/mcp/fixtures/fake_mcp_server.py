@@ -13,6 +13,7 @@ from typing import Any
 
 from mcp import types
 from mcp.server import MCPServer
+from mcp.server.extension import Extension
 from mcp.server.mcpserver import Context
 
 TINY_PNG_B64 = base64.b64encode(
@@ -184,6 +185,7 @@ class HttpFaultConfig:
     custom_headers_seen: list[dict[str, str]] = field(default_factory=list)
     protocol_versions_seen: list[str] = field(default_factory=list)
     methods_seen: list[str] = field(default_factory=list)
+    event_pages: dict[str | None, list[dict]] = field(default_factory=dict)
     events_seen: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
 
     def bump(self, tool_name: str) -> int:
@@ -256,6 +258,10 @@ class _FaultASGIWrapper:
                 return False
             return False
 
+        if self._state.handle_events_rpc and rpc_method in ("events/stream", "events/poll"):
+            await self._serve_event_page(rpc_method, json.loads(raw_body), send)
+            return True
+
         if self._state.handle_events_rpc and rpc_method in ("events/list", "events/subscribe", "events/unsubscribe"):
             payload = json.loads(raw_body.decode("utf-8"))
             req_id = payload.get("id", 1)
@@ -263,9 +269,9 @@ class _FaultASGIWrapper:
             self._state.events_seen.append((rpc_method, params))
             if rpc_method == "events/list":
                 if params.get("cursor") == "page-2":
-                    res = {"events": [{"name": "pr.merged", "description": "PR merged"}]}
+                    res = {"events": [{"name": "pr.merged", "description": "PR merged", "delivery": ["webhook", "push", "poll"]}]}
                 else:
-                    res = {"events": [{"name": "issue.opened", "description": "Issue opened"}], "nextCursor": "page-2"}
+                    res = {"events": [{"name": "issue.opened", "description": "Issue opened", "delivery": ["webhook"]}], "nextCursor": "page-2"}
                 await self._send_json(send, 200, {"jsonrpc": "2.0", "id": req_id, "result": res})
                 return True
             if rpc_method == "events/subscribe":
@@ -322,6 +328,27 @@ class _FaultASGIWrapper:
             await send({"type": "http.response.body", "body": blob})
             return True
         return False
+
+    async def _serve_event_page(self, method, request, send):
+        params, request_id = request["params"], request["id"]
+        self._state.events_seen.append((method, params))
+        cursor = params.get("cursor")
+        page = self._state.event_pages.get(cursor, [])
+        if method == "events/poll":
+            # A null cursor starts from now. Subsequent polls return occurrences and a page-level cursor.
+            next_cursor = page[-1]["cursor"] if page else cursor or "start"
+            result = {"resultType": "complete", "events": [{k: v for k, v in item.items() if k != "cursor"} for item in page],
+                      "cursor": next_cursor, "nextPollMs": 60000 if cursor else 1, "truncated": False, "hasMore": False}
+            await self._send_json(send, 200, {"jsonrpc": "2.0", "id": request_id, "result": result})
+            return
+        meta = {"io.modelcontextprotocol/subscriptionId": request_id}
+        frames = [("active", {"heartbeatMs": 60000, "cursor": cursor}), *(("event", item) for item in page)]
+        messages = [{"jsonrpc": "2.0", "method": "notifications/events/" + kind, "params": {**data, "_meta": meta}}
+                    for kind, data in frames]
+        messages.append({"jsonrpc": "2.0", "id": request_id, "result": {"resultType": "complete"}})
+        body = "".join(f"event: message\ndata: {json.dumps(msg)}\n\n" for msg in messages).encode()
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+        await send({"type": "http.response.body", "body": body})
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -425,11 +452,16 @@ class _FaultASGIWrapper:
         await send({"type": "http.response.body", "body": encoded})
 
 
+class _EventsExtension(Extension):
+    identifier = "io.modelcontextprotocol/events"
+
+
 class RunningFakeHttpMcpServer:
     def __init__(
         self,
         *,
         stateless: bool = False,
+        events: bool = False,
         legacy_sse: bool = False,
         ssl_certfile: str | None = None,
         ssl_keyfile: str | None = None,
@@ -442,7 +474,7 @@ class RunningFakeHttpMcpServer:
         self.ssl_keyfile = ssl_keyfile
         self.ssl_ca_certs = ssl_ca_certs
         self.ssl_cert_reqs = ssl_cert_reqs
-        self.faults = HttpFaultConfig()
+        self.faults = HttpFaultConfig(handle_events_rpc=events)
         self._mcp = self._build_mcp()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -457,7 +489,7 @@ class RunningFakeHttpMcpServer:
         self._ready = threading.Event()
 
     def _build_mcp(self) -> MCPServer:
-        server = MCPServer("fake-mcp-http")
+        server = MCPServer("fake-mcp-http", extensions=[_EventsExtension()] if self.faults.handle_events_rpc else [])
         faults = self.faults
 
         @server.tool(

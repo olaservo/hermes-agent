@@ -39,7 +39,7 @@ async def admit(route_name, route, payload):
     if (await asyncio.to_thread(events._load_routes, route["mcp_event"]["server"])).get(route_name) != route:
         raise RuntimeError("Subscription removed or replaced")
     if route.get("deliver") == "session":
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
         from gateway.platforms.webhook_mcp_events import render_occurrence_data
         values = {**occurrence, "data": render_occurrence_data(occurrence)}
         message = re.sub(r"\{(eventId|timestamp|data)\}", lambda match: str(values[match[1]]), route["prompt"])
@@ -84,7 +84,7 @@ async def _gateway_delivery(route_name, route, payload, identity):
 async def finish(route_name, route, error):
     logger.warning("Event subscription %s ended: %s", route_name, error)
     if route.get("deliver", "log") == "session":
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
         process_registry.completion_queue.put({
             "type": "mcp_event", "message": f"MCP event subscription {route_name} ended (code {error.get('code')}).",
             "session_key": route["mcp_event"]["session_key"],

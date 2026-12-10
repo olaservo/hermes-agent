@@ -10,7 +10,7 @@ from urllib.parse import unquote, urlsplit
 
 import hermes_yaml as yaml
 
-from tools.mcp.common import mcp_field
+from tools.mcp.models import mcp_field
 
 EXTENSION = "io.modelcontextprotocol/skills"
 MAX_RESOURCES = 512

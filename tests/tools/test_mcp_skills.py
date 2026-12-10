@@ -10,9 +10,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from tools.mcp import client as core
+from tools.mcp import connection as core
+from tools.mcp.models import get_runtime_store, _server_key
 from tools.mcp import skill_loading as loading
-from tools.mcp.registration import _register_server_tools, _select_utility_schemas
+from tools.mcp.handlers import _register_server_tools, _select_utility_schemas
 from tools.mcp.skills import EXTENSION, SkillVerificationError, parse_entry, read_verified
 from tools.registry import registry
 
@@ -55,18 +56,19 @@ class RemoteSession:
 
 @pytest.fixture
 def connected(tmp_path, monkeypatch):
-    from tools import approval_prompt
-    from tools.mcp import loop
-    from tools.approval_context import _approval_session_key
+    from approval import prompt as approval_prompt
+    from tools.mcp import runtime as loop
+    from approval.context import _approval_session_key
     token = _approval_session_key.set("skills-conversation")
     loading.clear_session("skills-conversation")
     server = core.MCPServerTask("docs")
     server.session = RemoteSession()
     server.initialize_result = SimpleNamespace(capabilities=SimpleNamespace(
         resources=SimpleNamespace(), prompts=None, extensions={EXTENSION: {}}))
-    monkeypatch.setattr(core, "_servers", {"docs": server})
-    monkeypatch.setattr(core, "_server_scope_keys", {})
-    monkeypatch.setattr(core, "_server_tool_scopes", {})
+    store = get_runtime_store()
+    monkeypatch.setattr(store, "servers", {_server_key("docs"): server})
+    monkeypatch.setattr(store, "scope_keys", {})
+    monkeypatch.setattr(store, "tool_scopes", {})
     monkeypatch.setattr(loop, "_run_on_mcp_loop", lambda factory, **kw: asyncio.run(factory()))
     consent = Mock(return_value="accept")
     monkeypatch.setattr(approval_prompt, "request_elicitation_consent", consent)
@@ -208,7 +210,7 @@ def test_generic_resource_reader_does_not_bypass_manifest_or_cross_server_consen
 
 
 def test_approvals_and_retained_entries_are_scoped_to_profile_session_and_route(connected, monkeypatch, tmp_path):
-    from tools.approval_context import _approval_session_key
+    from approval.context import _approval_session_key
     server, _ = connected
     loaded = call(uri=URI)
     args = {"uri": URI, "revision": loaded["revision"], "file_path": "references/check.md"}
@@ -230,7 +232,7 @@ def test_same_uri_on_different_servers_requires_separate_approval(connected, mon
     other = core.MCPServerTask("other")
     other.session = RemoteSession()
     other.initialize_result = server.initialize_result
-    monkeypatch.setitem(core._servers, "other", other)
+    monkeypatch.setitem(get_runtime_store().servers, _server_key("other"), other)
     names = _register_server_tools("other", other, {})
     try:
         rejected = json.loads(registry.dispatch("mcp__other__skill_view", {
@@ -269,7 +271,7 @@ def test_only_advertised_enabled_skills_get_utilities(resources, extensions, con
 
 @pytest.mark.parametrize("family", ["skills", "resources", "prompts"])
 def test_disabling_utility_family_invalidates_lazy_schema_cache(connected, family):
-    from tools.mcp.schema_cache import config_fingerprint, get_cached_entry
+    from tools.mcp.schema import config_fingerprint, get_cached_entry
     assert get_cached_entry("docs", config_fingerprint({})) is not None
     assert get_cached_entry("docs", config_fingerprint({"tools": {family: False}})) is None
 
@@ -314,7 +316,7 @@ def test_binary_and_unicode_bytes_are_verified_without_transformation():
 
 
 def test_session_cleanup_releases_entries(connected):
-    from tools.approval import clear_session
+    from approval.gate import clear_session
     call(uri=URI)
     assert loading._origins() == {"docs"}
     clear_session("skills-conversation")

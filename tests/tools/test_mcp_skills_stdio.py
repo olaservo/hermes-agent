@@ -5,17 +5,17 @@ from pathlib import Path
 import sys
 from unittest.mock import Mock
 
-from tools import approval_prompt
-from tools.approval import clear_session
-from tools.approval_context import _approval_session_key
-from tools.mcp.discovery import register_mcp_servers
-from tools.mcp.lifecycle import shutdown_mcp_servers
+from approval import prompt as approval_prompt
+from approval.gate import clear_session
+from approval.context import _approval_session_key
+from tools.mcp.manager import register_mcp_servers
+from tools.mcp.runtime import shutdown_mcp_servers
 from tools.registry import registry
 
 
 def test_remote_skill_load_uses_modern_metadata_and_lazy_verified_reads(tmp_path, monkeypatch):
     log = tmp_path / "wire.jsonl"
-    fixture = Path(__file__).parent / "fixtures" / "mcp_skills_server.py"
+    fixture = Path(__file__).parent / "mcp" / "fixtures" / "mcp_skills_server.py"
     token = _approval_session_key.set("skills-stdio")
     consent = Mock(return_value="accept")
     monkeypatch.setattr(approval_prompt, "request_elicitation_consent", consent)

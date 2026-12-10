@@ -13,7 +13,7 @@ import pytest
 
 from mcp.shared.exceptions import MCPError
 from tools.mcp import events
-from tools.mcp.registration import _select_utility_schemas
+from tools.mcp.handlers import _select_utility_schemas
 from tests.waiting import async_wait_until
 
 PUBLIC_URL = "https://hermes.example.com"
@@ -90,7 +90,7 @@ class TestUtilitySelection:
     def test_a_native_list_events_tool_keeps_every_event_utility(self):
         # Calendar servers commonly ship a native ``list_events`` tool; a native tool shadows a utility
         # of the same name, which would leave the model no way to list event types.
-        from tools.mcp import registration as reg
+        from tools.mcp import handlers as reg
         from tools.mcp.schema import _build_utility_schemas
         native = SimpleNamespace(name="list_events", description="Calendar events", inputSchema={"type": "object"})
         utilities = [e for e in _build_utility_schemas("cal") if e["handler_key"] in _EVENT_UTILITY_KEYS]
@@ -194,7 +194,7 @@ class TestSubscribe:
         def consent(message, description, **kwargs):
             shown.update(message=message, description=description)
             return "accept"
-        monkeypatch.setattr("tools.approval_prompt.request_elicitation_consent", consent)
+        monkeypatch.setattr("approval.prompt.request_elicitation_consent", consent)
         args = {"name": "feed.emission.created", "arguments": ARGS, "instructions": "Post a two-line summary.",
                 "deliver": "telegram", "deliver_chat_id": "-100123"}
         assert events._consent_error("ambush", args) is None
@@ -336,10 +336,10 @@ class TestRefresh:
 
 
 def test_event_handler_rechecks_negotiation_on_dispatch(monkeypatch):
-    from tools.mcp import handlers, discovery
+    from tools.mcp import handlers, manager
     server = _server(SimpleNamespace(protocol_version="2026-07-28"))
     server.initialize_result = SimpleNamespace(capabilities=SimpleNamespace(extensions={events.EXTENSION: {}}))
-    monkeypatch.setattr(discovery, "_get_connected_server_for_call", lambda _: server)
+    monkeypatch.setattr(manager, "_get_connected_server_for_call", lambda _: server)
     def dispatch(name, server, op, call, *args):
         server.session = SimpleNamespace(protocol_version="2026-07-28")
         server.initialize_result.capabilities.extensions = {}

@@ -45,7 +45,7 @@ from gateway.platforms.tcp_site import start_tcp_site
 from gateway.platforms.webhook_coalesce import WebhookCoalescer, validate_coalesce_config
 from gateway.platforms.webhook_filters import DEFAULT_SCRIPT_TIMEOUT_SECONDS, WebhookRouteProcessor
 from gateway.platforms.webhook_mcp_events import (
-    handle_mcp_event_control, mcp_event_delivery_id, render_mcp_event_prompt)
+    checkpoint_admitted, handle_mcp_event_control, mcp_event_delivery_id, render_mcp_event_prompt)
 from gateway.response_filters import is_autonomous_silence_response
 from gateway.webhook_targets import is_dispatchable_target, is_known_platform as _is_known_platform
 from persistence import AuthorityRefusal
@@ -708,10 +708,21 @@ class WebhookAdapter(BasePlatformAdapter):
         payload = self._parse_body(raw_body)
         if payload is _UNPARSEABLE:
             return _json_error("Cannot parse body", 400)
+        signed_id = (headers.get("svix-id") if headers.get("svix-signature")
+                     else headers.get("webhook-id") if headers.get("webhook-signature") else None)
+        delivery_id = mcp_event_delivery_id(route_config, payload, signed_id) or delivery_id
+        if route_config.get("mcp_event") and isinstance(payload, dict) and payload.get("type") in ("gap", "terminated"):
+            identity = _WebhookDeliveryIdentity.from_parts(profile, route_name, delivery_id)
+            if not self._record_delivery_id(identity, time.time()):
+                return web.json_response({"status": "duplicate", "delivery_id": delivery_id})
+            try:
+                return await handle_mcp_event_control(self, route_name, route_config, payload, profile)
+            except BaseException:
+                self._seen_deliveries.pop(identity, None)
+                raise
         mcp_control = await handle_mcp_event_control(self, route_name, route_config, payload, profile)
         if mcp_control is not None:
             return mcp_control
-        delivery_id = mcp_event_delivery_id(route_config, payload) or delivery_id
         event_type = (headers.get("X-GitHub-Event", "") or headers.get("X-GitLab-Event", "")
                       or payload.get("event_type", "") or payload.get("type", "") or "unknown")
         allowed_events = route_config.get("events", [])
@@ -774,6 +785,12 @@ class WebhookAdapter(BasePlatformAdapter):
                                               route_name=route_name, profile=profile, event_type=event_type)
         if outcome is None:
             return _json_error("Admission unavailable; retry this delivery", 503)
+        if route_config.get("coalesce") and (route_config.get("mcp_event") or {}).get("mode") in ("push", "poll"):
+            # A missing group key bypasses the debounce and admits this delivery immediately.
+            from tools.mcp.events import mark_coalesced_admission
+            await asyncio.to_thread(mark_coalesced_admission, route_name, [delivery_id])
+        if outcome == "accepted":
+            await checkpoint_admitted(route_name, route_config, payload)
         if outcome == "duplicate":
             return web.json_response({"status": "duplicate", "delivery_id": delivery_id}, status=200)
         return web.json_response({"status": "accepted", "route": route_name, "event": event_type,
@@ -788,6 +805,12 @@ class WebhookAdapter(BasePlatformAdapter):
         async def _admit_or_log():
             outcome = await self._admit_agent_run(payload, prompt, delivery_id, now, route_config=route_config,
                                                   route_name=route_name, profile=profile, event_type=event_type)
+            if (outcome in ("accepted", "duplicate")
+                    and (route_config.get("mcp_event") or {}).get("mode") in ("push", "poll")):
+                from tools.mcp.events import mark_coalesced_admission
+                await asyncio.to_thread(mark_coalesced_admission, route_name, [*superseded, delivery_id])
+            if outcome == "accepted":
+                await checkpoint_admitted(route_name, route_config, payload)
             if outcome is None:
                 logger.error("[webhook] Coalesced delivery %s on route %s was not admitted", delivery_id, route_name)
                 for released in (*superseded, delivery_id):

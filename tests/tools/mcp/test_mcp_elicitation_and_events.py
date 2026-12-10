@@ -153,8 +153,7 @@ def test_mcp_events_real_wire_list_subscribe_refresh_terminal_evict_and_unsubscr
     from tools.mcp.models import get_runtime_store
     from tools.registry import registry
 
-    with reset_mcp_state(), RunningFakeHttpMcpServer() as srv:
-        srv.faults.handle_events_rpc = True
+    with reset_mcp_state(), RunningFakeHttpMcpServer(events=True) as srv:
         hermes_home.write_config({
             "platforms": {"webhook": {"extra": {"public_url": "https://hook.example"}}},
             "mcp_servers": {"evsrv": {"url": srv.url, "trust": "full", "events": True}},

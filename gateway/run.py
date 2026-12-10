@@ -2862,7 +2862,7 @@ def _format_gateway_process_notification(evt: dict) -> str | None:
         text += "]"
         return text
 
-    if evt_type in ("async_delegation", "heartbeat"):
+    if evt_type in ("async_delegation", "heartbeat", "mcp_event"):
         from agent.completion_notices.rendering import format_process_notification
         return format_process_notification(evt)
 
@@ -2883,6 +2883,13 @@ def _drain_gateway_watch_events(completion_queue) -> list[dict]:
         evt_type = evt.get("type", "completion")
         if not event_visible(evt) or evt_type == "async_delegation":
             requeue.append(evt)  # hosted: only its own scope may deliver it; async_delegation: its own watcher does
+        elif evt_type == "mcp_event":
+            # A plain CLI session owns its own queue reader. Only gateway-routed
+            # subscriptions should be consumed by the gateway's idle watcher.
+            if str(evt.get("session_key") or "").startswith("agent:"):
+                watch_events.append(evt)
+            else:
+                requeue.append(evt)
         elif evt_type in {"watch_match", "watch_disabled", "watch_overflow_tripped", "watch_overflow_released",
                           "heartbeat"}:
             watch_events.append(evt)

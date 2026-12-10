@@ -722,7 +722,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 from agent.completion_notices.rendering import should_surface_notification
                 if not should_surface_notification(evt):
                     continue
-                if self._load_background_notifications_mode() == "off":
+                # Subscribing explicitly authorizes the MCP event turn. The
+                # background-process display preference only governs process notices.
+                if evt.get("type") != "mcp_event" and self._load_background_notifications_mode() == "off":
                     continue
                 if evt.get("type") == "heartbeat":
                     from gateway.session_automation import deliver_heartbeat
@@ -1024,7 +1026,11 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             return (evt_type, producer_id, "")
         # A liveness tick is one watch event like a match: without an identity the session authority
         # refuses it and the drain requeues it forever.
-        if evt_type in {"watch_match", "watch_disabled", "heartbeat"} and evt.get("event_id"):
+        if evt_type == "mcp_event" and evt.get("subscription_ended"):
+            return (evt_type, str(evt["session_id"]), ("terminated",))
+        if evt_type == "mcp_event" and evt.get("subscription_ended"):
+            return (evt_type, str(evt["session_id"]), ("terminated",))
+        if evt_type in {"watch_match", "watch_disabled", "heartbeat", "mcp_event"} and evt.get("event_id"):
             return (evt_type, str(evt["session_id"]), str(evt["event_id"]))
         if evt_type == "completion":
             producer_id = str(evt.get("session_id") or "")

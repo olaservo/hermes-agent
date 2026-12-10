@@ -244,3 +244,40 @@ async def test_refused_watch_wake_logs_the_refusal_code(tmp_path, monkeypatch, c
             'Watch notification not admitted for discord chat=42: admission_conflict']
     finally:
         authority.runner.session_store.close_all_db_handles()
+
+@pytest.mark.asyncio
+async def test_mcp_occurrence_queues_one_turn_in_its_idle_local_session(tmp_path, monkeypatch):
+    import queue
+    from gateway.session_local import create_local_session
+
+    runner, authority = await _authority(tmp_path, monkeypatch)
+    actor = SessionActor('test-owner', 'default', frozenset({'session:create', 'session:submit', 'session:read'}), 'fixture')
+    try:
+        ref = create_local_session(authority, actor, dict(request_id='forge', source='cli', model='fixture', toolsets=[]))
+        route = authority.sessions[ref.session_id].route
+        target = authority.persistence.bindings.receipt(ref.session_id).current_target
+        from tools.mcp import events, event_delivery
+        from terminal_backends.process_registry import process_registry
+        from unittest.mock import AsyncMock
+
+        name = "forge.your_move"
+        monkeypatch.setattr(events, "_descriptors", AsyncMock(return_value=([{"name": name, "delivery": ["push"]}], None)))
+        monkeypatch.setattr(events, "_callback_base", lambda: None)
+        result = await events._subscribe_event(None, {"name": name, "deliver": "session", "delivery": "push",
+                                                     "_session_key": route, "_parent_session_id": target}, "forge")
+        assert "subscribed" in result
+        route_name, subscription = next(iter(events._load_routes("forge").items()))
+        pending = queue.Queue()
+        monkeypatch.setattr(process_registry, "completion_queue", pending)
+        occurrence = {"name": name, "eventId": "priority-1", "timestamp": "2026-12-01T13:34:20Z",
+                      "data": {"kind": "priority"}}
+        for _ in range(2):
+            await event_delivery.admit(route_name, subscription, occurrence)
+        await runner._drain_watch_notifications(pending)
+        rows = authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)
+        assert len(rows) == 1 and rows[0].status == 'queued'
+        payload = admission_row(rows[0])['payload']
+        assert "priority-1" in payload['text']
+        assert payload['local_automation_v1']['owner'] == ref.session_id
+    finally:
+        runner.session_store.close_all_db_handles()

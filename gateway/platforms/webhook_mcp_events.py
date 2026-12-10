@@ -37,24 +37,30 @@ def render_mcp_event_prompt(adapter, route_config: dict, payload: Any, event_typ
     template = route_config.get("prompt")
     if not isinstance(template, str) or "{data}" not in template:
         return None
-    data = json.dumps(payload.get("data"), indent=2, ensure_ascii=False)
-    if len(data) > _MAX_EVENT_DATA_CHARS:
-        data = (f"{data[:_MAX_EVENT_DATA_CHARS]}\n[truncated: the first {_MAX_EVENT_DATA_CHARS:,} of "
-                f"{len(data):,} characters]")
+    data = render_occurrence_data(payload)
     return data.join(adapter._render_prompt(part, payload, event_type, route_name) if part else ""
                      for part in template.split("{data}"))
 
 
-def mcp_event_delivery_id(route_config: dict, payload: Any) -> Optional[str]:
-    """``eventId`` is the sketch's dedup key (stable across retries and redeliveries), unlike the
-    per-attempt ``webhook-id``."""
+def render_occurrence_data(payload):
+    data = json.dumps(payload.get("data"), indent=2, ensure_ascii=False)
+    if len(data) > _MAX_EVENT_DATA_CHARS:
+        data = (f"{data[:_MAX_EVENT_DATA_CHARS]}\n[truncated: the first {_MAX_EVENT_DATA_CHARS:,} of "
+                f"{len(data):,} characters]")
+    return data
+
+
+def mcp_event_delivery_id(route_config: dict, payload: Any, webhook_id: Optional[str] = None) -> Optional[str]:
+    """Use the stable Standard Webhooks delivery ID, falling back to an occurrence ID."""
     if _mcp_event(route_config) is None or not isinstance(payload, dict):
         return None
+    if webhook_id:
+        return f"mcp-webhook:{webhook_id}"
     event_id = payload.get("eventId")
     return f"mcp-event:{event_id}" if isinstance(event_id, str) and event_id else None
 
 
-def _store_cursor(route_name: str, cursor: str) -> None:
+def _store_cursor(route_name: str, cursor: Optional[str]) -> None:
     # Subscription state lives beside the route, never in it: an admitted run's reply is checked against
     # a digest of the route config, so a cursor written there would strand every run still in flight.
     from tools.mcp.events import store_cursor
@@ -62,10 +68,8 @@ def _store_cursor(route_name: str, cursor: str) -> None:
 
 
 def _remove_route(route_name: str) -> None:
-    from hermes_cli.webhook import _mutate_subscriptions
-    from tools.mcp.events import drop_state
-    _mutate_subscriptions(lambda subscriptions: subscriptions.pop(route_name, None))
-    drop_state(route_name)
+    from tools.mcp.events import _write_route
+    _write_route(route_name, None)
 
 
 async def _verification(adapter, route_name: str, route_config: dict, payload: dict, profile) -> Any:
@@ -93,7 +97,7 @@ async def _terminated(adapter, route_name: str, route_config: dict, payload: dic
 
 async def _gap(adapter, route_name: str, route_config: dict, payload: dict, profile) -> Any:
     cursor = payload.get("cursor")
-    if isinstance(cursor, str) and cursor:
+    if cursor is None or isinstance(cursor, str):
         await asyncio.to_thread(_store_cursor, route_name, cursor)
     logger.warning("[webhook] MCP event route %s: the server skipped events (gap); resuming from a fresh cursor",
                    route_name)
@@ -106,7 +110,7 @@ _CONTROL_HANDLERS = {"verification": _verification, "terminated": _terminated, "
 async def handle_mcp_event_control(adapter, route_name: str, route_config: dict, payload: Any,
                                    profile) -> Any:
     """The response for a control envelope on an MCP event route; None lets the delivery continue
-    as an event occurrence (whose replay cursor, when the server sends one, is remembered first)."""
+    as an event occurrence."""
     if _mcp_event(route_config) is None or not isinstance(payload, dict):
         return None
     kind = payload.get("type")
@@ -118,7 +122,12 @@ async def handle_mcp_event_control(adapter, route_name: str, route_config: dict,
         # does not know (a later revision's) so the server stops retrying it; it never starts a run.
         logger.info("[webhook] MCP event route %s: ignoring a control envelope of unknown type %r", route_name, kind)
         return _json({"status": "ignored", "type": kind if isinstance(kind, str) else None})
-    cursor = payload.get("cursor")
-    if isinstance(cursor, str) and cursor:
-        await asyncio.to_thread(_store_cursor, route_name, cursor)
     return None
+
+
+async def checkpoint_admitted(route_name, route_config, payload):
+    event = _mcp_event(route_config)
+    if event and event.get("mode", "webhook") == "webhook" and isinstance(payload, dict):
+        cursor = payload.get("cursor")
+        if cursor is None or isinstance(cursor, str):
+            await asyncio.to_thread(_store_cursor, route_name, cursor)

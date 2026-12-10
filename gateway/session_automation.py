@@ -583,7 +583,7 @@ def snapshot_automation(authority, adapter, event, identity):
 # process-registry ``producer_identity``, or a Kanban ``route_wake_identity``) names the turn's ``turn_origin()``.
 _IDENTITY_ORIGINS = {'async_delegation': 'delegation_result', 'completion': 'process_notification',
                      'watch_match': 'process_notification', 'watch_disabled': 'process_notification',
-                     'heartbeat': 'process_notification', 'kanban-wake': 'kanban_wake'}
+                     'heartbeat': 'process_notification', 'kanban-wake': 'kanban_wake', 'mcp_event': 'process_notification'}
 
 
 def _identity_origin(descriptor):

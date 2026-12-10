@@ -1148,8 +1148,8 @@ def _select_utility_schemas(server_name: str, server: "MCPServerTask", config: d
 
     def _skip_reason(handler_key: str) -> Optional[str]:
         family = _UTILITY_CAPABILITY_ATTRS[handler_key]
-        if family == "events":  # opt-in: the SDK drops the server's ``events`` capability
-            return None if _events.events_enabled(config) else "events not enabled"
+        if family == "events":
+            return None if _events.events_enabled(config) and _events.events_available(server) else "events unavailable"
         if not enabled[family]:
             return f"{family} disabled"
         if advertised is not None:

@@ -957,59 +957,40 @@ The 5-minute default timeout mirrors the gateway approval default so users on as
 
 ## MCP Events (experimental)
 
-Some MCP servers can notify an agent when something happens upstream (a new email, an incident, a
-new item in a feed) through the `events/*` methods of the
-[MCP events design sketch](https://github.com/modelcontextprotocol/experimental-ext-triggers-events/blob/main/docs/design-sketch-proposal.md).
-The proposal is still a working-group draft. Hermes implements its **webhook** delivery mode: the
-server POSTs each event to the gateway's [webhook listener](../messaging/webhooks.mdx), and every
-event starts an agent run like any other webhook route.
-
-Turn it on per server, and tell Hermes the public HTTPS address of the webhook listener (servers
-reject plain-HTTP callbacks, so put a TLS-terminating reverse proxy or tunnel in front of port 8644):
+Enable `events: true` on an MCP server to receive events such as job completions or chat messages.
+Hermes tries modern discovery first and exposes the event tools when the server advertises
+`io.modelcontextprotocol/events` on protocol 2026-07-28 or later.
+See [SEP-3415](https://modelcontextprotocol.io/seps/3415-events-extension) and the
+[beta Events specification](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx).
 
 ```yaml
 mcp_servers:
-  ambush:
+  kitchen:
     url: "https://example.com/mcp"
-    events: true          # registers the event utility tools for this server
-
-platforms:
-  webhook:
-    enabled: true
-    extra:
-      public_url: "https://hermes.example.com"
+    events: true
 ```
 
-The server then gets three more utility tools:
+Use `list_event_types` to inspect the available types and delivery modes. Give `subscribe_event`
+the type's `name`, its `arguments`, and instructions for the agent. Hermes asks for approval.
+Set `delivery` to `push`, `poll` or `webhook` to choose a transport. The default preference is
+webhook when a public HTTPS callback is configured, then push, then poll.
 
-- `list_event_types`: the event types the server offers, and your current subscriptions to them
-- `subscribe_event`: subscribe with the event's arguments, what to do when it arrives
-  (`instructions`, up to 2000 characters) and where each run's result goes (`deliver`,
-  `deliver_chat_id`). You are asked to approve every subscription, since it starts unattended agent
-  runs; the approval shows the instructions and the destination in full.
-- `unsubscribe_event`: cancel a subscription
+For push or poll in a CLI or TUI session, use `deliver: session` to enqueue the event in the
+originating session. The queue is in memory. These subscriptions are tied to the process that
+created them. After a restart, resume the owning conversation and subscribe again to routes marked `needsResubscribe` in `list_event_types`. For gateway destinations such as `log` or
+`telegram`, run the webhook platform on the local loopback interface. Push and poll submit
+signed occurrences to this listener. Only webhook delivery requires the externally reachable
+`platforms.webhook.extra.public_url`.
 
-Each subscription is stored as a dynamic webhook route (`hermes webhook list` shows it) with its own
-`whsec_` signing secret; the grant and the replay cursor are kept beside it in
-`mcp_event_subscriptions.json`, so the route itself only changes when you resubscribe with different
-instructions or a different destination. Hermes answers the server's signed verification challenge, deduplicates
-events by `eventId`, and refreshes the subscription before the lifetime the server granted runs out
-while the MCP connection is up (and again whenever it reconnects). With `lazy: true` or
-`idle_timeout_seconds` the connection is not always up, so a subscription can lapse until the next
-connection resubscribes it. A refresh the server refuses
-for good (access revoked, event type removed, arguments no longer valid) removes the route; other
-failures are retried with back-off. Turning the route off in the webhook dashboard lets the
-subscription lapse, and turning it back on resubscribes it. If the server ends a subscription,
-Hermes removes the route and tells the `deliver` target. Events only arrive while
-`hermes gateway run` is running. The event payload reaches the run whole, up to 32,000 characters
-of JSON, with a note when it is cut. Event payloads are external data: event runs use the same
-constrained webhook toolset as other webhook routes.
-The listener's per-route rate limit (`platforms.webhook.extra.rate_limit`, 30 a minute by default)
-applies to event deliveries too; raise it for a busy event type, since a server may not retry a
-rejected delivery.
+Each push subscription holds its own stream. Poll uses the server's suggested delay, bounded
+by `event_poll_floor_ms`, and immediately drains a backlog. Disconnecting stops the active readers.
+While the subscription is enabled, reconnecting resumes from the saved cursor, with replay bounded by
+`event_max_age_ms`. Gateway delivery advances after admission and session delivery after enqueue.
+Event data is labeled external and limited to 32,000 characters in the run prompt.
 
-Not supported yet: the `poll` and `push` delivery modes, and subscriptions made from a secondary
-agent under `gateway.multiplex_profiles`.
+Use `unsubscribe_event` with the same name and arguments to remove a subscription. A server
+termination or permanent refusal also removes it. Webhook subscriptions refresh while connected.
+Secondary profiles under `gateway.multiplex_profiles` are unsupported.
 
 ## Running Hermes as an MCP server
 

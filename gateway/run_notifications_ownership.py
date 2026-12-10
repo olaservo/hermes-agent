@@ -54,6 +54,9 @@ def _local_completion_card(evt: dict) -> dict[str, str]:
                 "display_text": evt.get("_display_text") or process_completion_display_text([evt])}
     if evt_type == "async_delegation":
         return {"display_kind": "async_delegation_complete", "display_text": async_delegation_display_text(evt)}
+    if evt_type == "mcp_event":
+        from gateway.response_filters import INTERNAL_NOTIFICATION_DISPLAY_KIND
+        return {"display_kind": INTERNAL_NOTIFICATION_DISPLAY_KIND, "display_text": "MCP event received"}
     if evt_type == "heartbeat":
         # The wake stays machinery (no bubble, and a quiet tick may end in silence); the receipt lets an
         # idle CLI open the turn with one line and show the agent's reply.

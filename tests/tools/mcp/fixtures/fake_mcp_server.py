@@ -13,6 +13,7 @@ from typing import Any
 
 from mcp import types
 from mcp.server import MCPServer
+from mcp.server.extension import Extension
 from mcp.server.mcpserver import Context
 
 TINY_PNG_B64 = base64.b64encode(
@@ -263,9 +264,9 @@ class _FaultASGIWrapper:
             self._state.events_seen.append((rpc_method, params))
             if rpc_method == "events/list":
                 if params.get("cursor") == "page-2":
-                    res = {"events": [{"name": "pr.merged", "description": "PR merged"}]}
+                    res = {"events": [{"name": "pr.merged", "description": "PR merged", "delivery": ["webhook"]}]}
                 else:
-                    res = {"events": [{"name": "issue.opened", "description": "Issue opened"}], "nextCursor": "page-2"}
+                    res = {"events": [{"name": "issue.opened", "description": "Issue opened", "delivery": ["webhook"]}], "nextCursor": "page-2"}
                 await self._send_json(send, 200, {"jsonrpc": "2.0", "id": req_id, "result": res})
                 return True
             if rpc_method == "events/subscribe":
@@ -425,11 +426,16 @@ class _FaultASGIWrapper:
         await send({"type": "http.response.body", "body": encoded})
 
 
+class _EventsExtension(Extension):
+    identifier = "io.modelcontextprotocol/events"
+
+
 class RunningFakeHttpMcpServer:
     def __init__(
         self,
         *,
         stateless: bool = False,
+        events: bool = False,
         legacy_sse: bool = False,
         ssl_certfile: str | None = None,
         ssl_keyfile: str | None = None,
@@ -442,7 +448,7 @@ class RunningFakeHttpMcpServer:
         self.ssl_keyfile = ssl_keyfile
         self.ssl_ca_certs = ssl_ca_certs
         self.ssl_cert_reqs = ssl_cert_reqs
-        self.faults = HttpFaultConfig()
+        self.faults = HttpFaultConfig(handle_events_rpc=events)
         self._mcp = self._build_mcp()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -457,7 +463,7 @@ class RunningFakeHttpMcpServer:
         self._ready = threading.Event()
 
     def _build_mcp(self) -> MCPServer:
-        server = MCPServer("fake-mcp-http")
+        server = MCPServer("fake-mcp-http", extensions=[_EventsExtension()] if self.faults.handle_events_rpc else [])
         faults = self.faults
 
         @server.tool(

@@ -879,3 +879,29 @@ async def test_raw_output_modes_are_human_facing(monkeypatch, tmp_path):
         assert "proc_deadbeef" not in text and "[Background process" not in text and "~" not in text
         assert "\x1b[" not in text
         assert "make -j8 all" in text
+
+
+@pytest.mark.asyncio
+async def test_idle_gateway_routes_subscribed_mcp_event_and_preserves_cli_notice(monkeypatch, tmp_path):
+    from gateway.run_notifications import _watch_notification_metadata
+
+    runner = _build_runner(monkeypatch, tmp_path, "off")
+    adapter = runner.adapters[Platform.TELEGRAM]
+    notices = queue.Queue()
+    event = {"type": "mcp_event", "session_key": "agent:main:telegram:dm:123",
+             "session_id": "forge-move-route", "event_id": "move-1", "message": "Priority for Hermes"}
+    cli_event = dict(event, session_key="standalone-cli")
+    notices.put(cli_event)
+    notices.put(event)
+    await runner._drain_watch_notifications(notices)
+
+    adapter.handle_message.assert_awaited_once()
+    wake = adapter.handle_message.await_args.args[0]
+    assert wake.internal and wake.source.chat_id == "123" and event["message"] in wake.text
+    assert runner._completion_delivery_identity(event) == ("mcp_event", "forge-move-route", "move-1")
+    occurrence = {**event, "event_id": "terminated"}
+    control = {**occurrence, "subscription_ended": True}
+    assert runner._completion_delivery_identity(control) != runner._completion_delivery_identity(occurrence)
+    local = _watch_notification_metadata(event, SimpleNamespace(platform=Platform.LOCAL))
+    assert local["display_kind"] == "internal_notification"
+    assert notices.get_nowait() is cli_event and notices.empty()

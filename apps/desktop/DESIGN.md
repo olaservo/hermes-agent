@@ -119,6 +119,21 @@ Agent rows are transparent, 45px tall, with 10px horizontal padding, 7px between
 groups, and 20px colored robot tiles using the exported Figma artwork. Do not
 replace them with blue selection cards or large antenna-outline avatars.
 Selected/hovered names brighten without painting an agent-row background.
+
+The sidebar has three looks (`store/portal-sidebar-style.ts`, `data-portal-sidebar` on `<html>`):
+**cards** (the default above), **slim** (36px one-line agent cards under a 32px machine header) and
+**rows** (28px cards under a 28px header, 32px chat rows). Slim and rows put an agent's bare chat
+count ("3", nothing when empty; the full "3 chats" stays the spoken description) in one right-aligned
+column, with the card's menu and new chat standing over it on hover. They also fold away chrome the
+list repeats: the filter moves into the search field (it stays in the header while it narrows the
+list), an online machine drops its "Connected" label (Connecting and Offline keep theirs), and New
+chat's keycaps and agent picker recede until the row is pointed at or focused. People choose a look
+under Settings › Appearance › Theme › **Sidebar view**: Default (cards), Compact (slim) and Extra
+compact (rows), drawn as 92×60 thumbnails (`settings/appearance-theme-rows.tsx`, colours from the
+`--portal-thumb-*` roles) like Color mode beside it; the row's one-liner follows the thumbnail pointed
+at, else the chosen one. Spacing is not on the overview: it sizes every list, so it lives in Window &
+layout and Advanced › Layout.
+
 Names, descriptions, colors, and connection status use actual owner metadata;
 never invent team names, sharing counts, or connection state.
 
@@ -369,8 +384,10 @@ Simple mode brings it back from one floating 44×40 button at the stage's top-le
 band (1061:7816, `app/shell/panel-reveal.tsx`), and Advanced from the band's sidebar button; below wide
 the band's button is the sheet's menu in both. Dragging the sidebar's sash 72px under its 280px minimum
 (`--sessions-pane-collapse-width`) folds it live as the pointer crosses and on release, writing no
-width, so it returns at the width it had; a drag that stops short rests at the minimum. Classic defines
-no fold width, so its sash never folds.
+width, so it returns at the width it had; a drag that stops short rests at the minimum. The zone
+menu's Minimize folds it the same way rather than leaving a restore rail, so both gestures end in one
+state with the same ways back. Classic defines no fold width, so its sash never folds and its
+Minimize keeps the rail.
 
 Below New chat the sidebar follows the same panel (Centre 16292:15509): sections under sentence-case
 mono captions with the disclosure chevron right after the label (Agents keeps its brand count badge at
@@ -737,6 +754,9 @@ blocks'; an override under a media query (a width class, a coarse pointer) is no
 | `--portal-raw-black` | `#000` | ″ |  |
 | `--portal-raw-elevated-dark` | `#0d0d1e` | ″ | The floating fill (menus, popovers, dialogs, drawers, toasts): solid in both modes, never see-through (LB-08; Figma 878:6044 #0D0D1E on dark, white on light). |
 | `--portal-raw-elevated-light` | `#ffffff` | ″ |  |
+| `--portal-raw-thumb-canvas-light` | `#f3f3f6` | ″ | Appearance thumbnails (HADESK-644): the sidebar-view schematic canvas on light and on dark, and the Dark color-mode preview, which keeps its own canvas in both modes so it stays recognizable. |
+| `--portal-raw-thumb-canvas-dark` | `#111129` | ″ |  |
+| `--portal-raw-thumb-dark-preview` | `#0e0e22` | ″ |  |
 | `--portal-raw-floating-dark` | `#202033` | ″ | Opaque navy-charcoal for model picker, filter, provider, effort, and benchmark help floating menus on dark. |
 | `--portal-raw-green` | `#00f279` | ″ | Figma secondary/green (live dots and gradients); at .6 it is the connected / online ink on dark (1089:8305). |
 | `--portal-raw-green-60` | `color-mix(in srgb, var(--portal-raw-green) 60%, transparent)` | ″ |  |
@@ -814,6 +834,14 @@ blocks'; an override under a media query (a width class, a coarse pointer) is no
 | `--portal-loading-subtitle` | `var(--portal-raw-loading-subtitle-dark)` | `var(--portal-raw-loading-subtitle-light)` | The loading screen's subtitle (HADESK-464): the slate for this mode (see raw.css). |
 | `--portal-surface-brand-hover` | `color-mix(in srgb, var(--portal-surface-brand) 86%, var(--ui-base))` | ″ | A brand-filled card under the pointer (the sidebar's Create an Account): a step toward the ink. |
 | `--portal-text-brand` | `var(--portal-raw-accent-ink-dark)` | `var(--portal-raw-accent-ink-light)` |  |
+| `--portal-thumb-canvas` | `var(--portal-raw-thumb-canvas-dark)` | `var(--portal-raw-thumb-canvas-light)` | Appearance thumbnails (settings/appearance-thumbnails.css, HADESK-644): canvas, the schematic's row pills and their stroke, its strong and quiet bars, the unselected frame and the selected one (brand ink: AA on either canvas) with its soft ring. |
+| `--portal-thumb-pill` | `var(--portal-raw-highlight-5)` | `var(--portal-raw-pure-white)` |  |
+| `--portal-thumb-stroke` | `var(--portal-raw-ink-14)` | `color-mix(in srgb, var(--ui-base) 12%, transparent)` |  |
+| `--portal-thumb-bar-strong` | `color-mix(in srgb, var(--ui-base) 24%, transparent)` | `var(--portal-raw-ink-22)` |  |
+| `--portal-thumb-bar` | `var(--portal-raw-ink-14)` | `color-mix(in srgb, var(--ui-base) 12%, transparent)` |  |
+| `--portal-thumb-frame` | `var(--portal-raw-ink-14)` | `color-mix(in srgb, var(--ui-base) 12%, transparent)` |  |
+| `--portal-thumb-frame-selected` | `var(--portal-text-brand)` | ″ |  |
+| `--portal-thumb-ring-selected` | `color-mix(in srgb, var(--portal-text-brand) 25%, transparent)` | `color-mix(in srgb, var(--portal-text-brand) 10%, transparent)` |  |
 | `--portal-composer-fill` | `color-mix( in srgb, var(--portal-raw-pure-white) 8%, color-mix( in srgb, var(--portal-surface-tint) 10%, color-mix(in srgb, var(--portal-raw-black) 80%, var(--ui-chat-surface-background)) ) )` | `color-mix(in srgb, var(--portal-raw-pure-white) 98%, var(--ui-chat-surface-background))` | The composer card (msg 16292:15670): white .05 / blue .10 / black .80 at .94, flattened onto the stage so the transcript never shows through. Figma's card lets 6% of the art through, which lifts it to #171635 on Wing; the opaque card takes white .08 to land there. Light draws it white (16292:27185). Its resting prompt is the card's heading line (16292:15681), a step back from typed text. |
 | `--portal-composer-prompt-ink` | `var(--portal-text-tertiary)` | ″ |  |
 | `--portal-composer-cta-fill` | `var(--portal-raw-ink-90)` | ″ | The composer's high-contrast CTA circle: Talk, Stop and the dictation strip's insert. Ink at .9 carrying the card's own colour — black-on-white in light, white-on-navy in dark (HADESK-378). |
@@ -1284,10 +1312,10 @@ blocks'; an override under a media query (a width class, a coarse pointer) is no
 | `--portal-sidebar-machine-radius` | `12px` | ″ |  |
 | `--portal-sidebar-machine-pad` | `0.3125rem` | ″ |  |
 | `--portal-sidebar-machine-head` | `2.5rem` | ″ |  |
-| `--portal-sidebar-agent-inset` | `0.25rem` | ″ | Agent cards (16292:15592): radius 9, 6px leading pad (12 to the name past the 32px tile), 16px trailing, 12px over and under, a soft drop shadow. The open agent is the brand slab, white .10 / black .40 / blue (#2E2EA8); the others white .10 / black .60 / blue .30 (16292:15630). Both carry the CRT texture at 5% colour-dodge. Light draws both as blue .10 on white .80 under a 1px brand rule, the open one solid brand, the others brand .10 (16292:25188, 16292:25226), the texture at 90%. |
+| `--portal-sidebar-agent-inset` | `0.375rem` | ″ | Agent cards (16292:15592; HADESK-505): radius 9, 10px leading pad + 6px inset (16px total leading, matching 16px trailing), 12px over and under, a soft drop shadow. The open agent is the brand slab, white .10 / black .40 / blue (#2E2EA8); the others white .10 / black .60 / blue .30 (16292:15630). Both carry the CRT texture at 5% colour-dodge. Light draws both as blue .10 on white .80 under a 1px brand rule, the open one solid brand, the others brand .10 (16292:25188, 16292:25226), the texture at 90%. |
 | `--portal-sidebar-agent-radius` | `9px` | ″ |  |
 | `--portal-sidebar-agent-pad-block` | `0.75rem` | ″ |  |
-| `--portal-sidebar-agent-pad-start` | `0.375rem` | ″ | `(max-width: 639.98px)`: `0.5rem`. |
+| `--portal-sidebar-agent-pad-start` | `0.625rem` | ″ | `(max-width: 639.98px)`: `0.5rem`. |
 | `--portal-sidebar-agent-pad-end` | `1rem` | ″ | `(max-width: 639.98px)`: `0.25rem`. |
 | `--portal-sidebar-agent-gap` | `0.75rem` | ″ | `(max-width: 639.98px)`: `0.5rem`. |
 | `--portal-sidebar-agent-action-gap` | `0.25rem` | ″ | `(max-width: 639.98px)`: `0`. |
@@ -1917,7 +1945,8 @@ Top-edge panels extend into the native titlebar band. Their tab strips remain
 inside their own zones so tab drops, focus, and split boundaries use the same
 geometry. Panels without room beside the measured window controls place their
 tabs on a full-width row below the controls. Minimized row groups use vertical
-restore rails, including groups with multiple tabs. Sidebar buttons and shortcuts
+restore rails, including groups with multiple tabs; a zone that folds on a deep sash drag (the
+redesign's chat sidebar) minimizes to that fold instead. Sidebar buttons and shortcuts
 restore minimized or fully hidden side groups without changing the selected tab.
 Lower panels keep local headers. Empty header space moves the window;
 tabs and actions remain no-drag, with native-control space reserved from the

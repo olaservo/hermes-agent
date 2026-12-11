@@ -647,6 +647,7 @@ class MCPServerTask:
             if (
                 config.get("transport") != "sse"
                 and not config.get("skip_preflight")
+                and not self._events_discovery_first()
                 and liveness_for(self.name).kind != "server_json"
                 and not self._ready.is_set()
                 and self._auth_type != "oauth"
@@ -1030,10 +1031,24 @@ class MCPServerTask:
             "message_handler": self._make_message_handler(),
             "logging_callback": self._make_logging_callback(),
         }
+        if _events.events_enabled(self._config):
+            kwargs["extensions"] = {_events.EXTENSION: {}}
         for handler in (self._sampling, self._elicitation):
             if handler:
                 kwargs.update(handler.session_kwargs())
         return kwargs
+
+    def _open_session(self, read, write):
+        session = ClientSession(read, write, **self._session_kwargs())
+        if _events.events_enabled(self._config):
+            # EventWire imports the optional SDK. Load it at the same boundary as ClientSession.
+            wire = _import_with_deadlock_retry("tools.mcp.event_wire")
+            wire.EventWire(session, stdio=not self._is_http())
+        return session
+
+    def _events_discovery_first(self) -> bool:
+        mode = str(self._config.get("protocol", "auto")).lower().strip()
+        return _events.events_enabled(self._config) and mode not in ("legacy", "handshake")
 
     async def _negotiate_session(self, session, connect_timeout: float):
         def call(method: str):
@@ -1049,7 +1064,17 @@ class MCPServerTask:
         try:
             return await call("discover")
         except Exception as exc:
-            if isinstance(exc, asyncio.TimeoutError) or self._credentials_rejection_recorded():
+            if self._credentials_rejection_recorded():
+                raise
+            if self._events_discovery_first():
+                code = getattr(getattr(exc, "error", exc), "code", None)
+                if self._is_http():
+                    opaque = code == -32603 and "server returned an error response" in str(exc).lower()
+                    if code != -32601 and not (opaque and self._http_rejection.get("status") in (400, 404, 405)):
+                        raise
+                elif code in range(-32026, -32019) or (code is None and not isinstance(exc, TimeoutError)):
+                    raise
+            elif isinstance(exc, asyncio.TimeoutError):
                 raise
             logger.info("MCP server '%s': server/discover rejected (%s) under protocol=%s — falling back to legacy initialize", self.name, exc, mode)
             try:
@@ -1084,6 +1109,8 @@ class MCPServerTask:
         self.initialize_result = await self._negotiate_session(session, connect_timeout)
         self._reconnecting = False
         self.session = session
+        if _events.events_enabled(self._config) and _events.events_available(self):
+            session.hermes_events.configure_headers()
         if mark_lifecycle:
             self._mark_lifecycle_started()
         await self._discover_tools()
@@ -1099,6 +1126,7 @@ class MCPServerTask:
         finally:
             if events_task is not None:
                 events_task.cancel()
+                await asyncio.gather(events_task, return_exceptions=True)
         if reason in ("reconnect", "shutdown"):
             self.session = None
             self._ready.clear()
@@ -1109,7 +1137,7 @@ class MCPServerTask:
     async def _serve_transport(self, transport_cm, label: str, connect_timeout: float) -> str:
         try:
             async with transport_cm as streams:
-                async with ClientSession(streams[0], streams[1], **self._session_kwargs()) as session:
+                async with self._open_session(streams[0], streams[1]) as session:
                     return await self._serve_session(session, connect_timeout, label)
         except BaseExceptionGroup as eg:
             return self._reconnect_or_reraise_group(eg)
@@ -1266,7 +1294,7 @@ class MCPServerTask:
                 if new_pids:
                     _track_spawned_children(self.name, new_pids)
                 self._stdio_child_pids = set(new_pids)
-                async with ClientSession(read_stream, write_stream, **self._session_kwargs()) as session:
+                async with self._open_session(read_stream, write_stream) as session:
                     connect_timeout = float(config.get("connect_timeout", _DEFAULT_CONNECT_TIMEOUT))
                     return await self._serve_session(session, connect_timeout, mark_lifecycle=True)
         except Exception as exc:

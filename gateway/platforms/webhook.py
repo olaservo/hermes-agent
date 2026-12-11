@@ -45,7 +45,7 @@ from gateway.platforms.tcp_site import start_tcp_site
 from gateway.platforms.webhook_coalesce import WebhookCoalescer, validate_coalesce_config
 from gateway.platforms.webhook_filters import DEFAULT_SCRIPT_TIMEOUT_SECONDS, WebhookRouteProcessor
 from gateway.platforms.webhook_mcp_events import (
-    handle_mcp_event_control, mcp_event_delivery_id, render_mcp_event_prompt)
+    checkpoint_admitted, handle_mcp_event_control, mcp_event_delivery_id, render_mcp_event_prompt)
 from gateway.response_filters import is_autonomous_silence_response
 from gateway.webhook_targets import is_dispatchable_target, is_known_platform as _is_known_platform
 from persistence import AuthorityRefusal
@@ -734,10 +734,14 @@ class WebhookAdapter(BasePlatformAdapter):
     async def _handle_webhook(self, request: web.Request) -> web.Response:
         """POST /webhooks/{route_name} — receive and process a webhook event."""
         route_name, route_config, profile, error_response = self._resolve_route(request)
-        if error_response is None:
-            raw_body, family, error_response = await self._read_authenticated_body(request, route_name, route_config)
         if error_response is not None:
             return error_response
+        # A successful route lookup is reached only inside the running aiohttp adapter.
+        assert route_config is not None and web is not None
+        raw_body, family, error_response = await self._read_authenticated_body(request, route_name, route_config)
+        if error_response is not None:
+            return error_response
+        assert raw_body is not None
         headers = request.headers
         delivery_id = _delivery_id(family, headers, raw_body)
         # A parked profile is retried, before any delivery id is recorded. The check resolves
@@ -754,13 +758,22 @@ class WebhookAdapter(BasePlatformAdapter):
         payload = self._parse_body(raw_body)
         if payload is _UNPARSEABLE:
             return _json_error("Cannot parse body", 400)
+        signed_id = delivery_id if family == "standard" else None
+        mcp_delivery_id = mcp_event_delivery_id(route_config, payload, signed_id)
+        pre_upgrade_id = None if mcp_delivery_id else _pre_upgrade_delivery_id(family, headers)
+        delivery_id = mcp_delivery_id or delivery_id
+        if route_config.get("mcp_event") and isinstance(payload, dict) and payload.get("type") in ("gap", "terminated"):
+            identity = _WebhookDeliveryIdentity.from_parts(profile, route_name, delivery_id)
+            if not self._record_delivery_id(identity, time.time()):
+                return web.json_response({"status": "duplicate", "delivery_id": delivery_id})
+            try:
+                return await handle_mcp_event_control(self, route_name, route_config, payload, profile)
+            except BaseException:
+                self._seen_deliveries.pop(identity, None)
+                raise
         mcp_control = await handle_mcp_event_control(self, route_name, route_config, payload, profile)
         if mcp_control is not None:
             return mcp_control
-        mcp_delivery_id = mcp_event_delivery_id(route_config, payload)  # ty: ignore[invalid-argument-type]
-        # An MCP event's own id was its key on earlier builds too: no pre-upgrade lookup for it.
-        pre_upgrade_id = None if mcp_delivery_id else _pre_upgrade_delivery_id(family, headers)
-        delivery_id = mcp_delivery_id or delivery_id
         event_type = (headers.get("X-GitHub-Event", "") or headers.get("X-GitLab-Event", "")
                       or payload.get("event_type", "") or payload.get("type", "") or "unknown")
         allowed_events = route_config.get("events", [])
@@ -825,6 +838,12 @@ class WebhookAdapter(BasePlatformAdapter):
                                               pre_upgrade_id=pre_upgrade_id)
         if outcome is None:
             return _json_error("Admission unavailable; retry this delivery", 503)
+        if route_config.get("coalesce") and (route_config.get("mcp_event") or {}).get("mode") in ("push", "poll"):
+            # A missing group key bypasses the debounce and admits this delivery immediately.
+            from tools.mcp.events import mark_coalesced_admission
+            await asyncio.to_thread(mark_coalesced_admission, route_name, [delivery_id])
+        if outcome == "accepted":
+            await checkpoint_admitted(route_name, route_config, payload)
         if outcome == "duplicate":
             return web.json_response({"status": "duplicate", "delivery_id": delivery_id}, status=200)
         return web.json_response({"status": "accepted", "route": route_name, "event": event_type,
@@ -839,6 +858,12 @@ class WebhookAdapter(BasePlatformAdapter):
         async def _admit_or_log():
             outcome = await self._admit_agent_run(payload, prompt, delivery_id, now, route_config=route_config,
                                                   route_name=route_name, profile=profile, event_type=event_type)
+            if (outcome in ("accepted", "duplicate")
+                    and (route_config.get("mcp_event") or {}).get("mode") in ("push", "poll")):
+                from tools.mcp.events import mark_coalesced_admission
+                await asyncio.to_thread(mark_coalesced_admission, route_name, [*superseded, delivery_id])
+            if outcome == "accepted":
+                await checkpoint_admitted(route_name, route_config, payload)
             if outcome is None:
                 logger.error("[webhook] Coalesced delivery %s on route %s was not admitted", delivery_id, route_name)
                 for released in (*superseded, delivery_id):

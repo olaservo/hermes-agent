@@ -1,14 +1,4 @@
-"""MCP Events client, webhook delivery (the experimental ``events/*`` extension of the Triggers & Events
-WG: modelcontextprotocol/experimental-ext-triggers-events ``docs/design-sketch-proposal.md``).
-
-Opt-in per server (``mcp_servers.<name>.events: true``): the SDK drops the server's ``events``
-capability while parsing, so it cannot gate these tools the way ``resources``/``prompts`` do. Each
-subscription is a dynamic webhook route (``webhook_subscriptions.json``) with an ``mcp_event`` block
-(server, event name, arguments); its grant and replay cursor live in ``mcp_event_subscriptions.json``.
-The gateway's webhook adapter receives the deliveries (``gateway/platforms/webhook_mcp_events.py``) and
-the server task keeps every route's subscription alive with :func:`run_refresh_loop`. Delivery modes
-``poll`` and ``push`` are not implemented.
-"""
+"""MCP Events client for SEP-3415 webhook, push and poll delivery."""
 
 import asyncio
 import base64
@@ -22,12 +12,15 @@ import time
 from datetime import datetime
 from typing import Any, Optional
 
+from hermes_cli import webhook
+from utils import atomic_json_write
 from tools.mcp.models import _parse_boolish
 from tools.mcp.models import _check_call_admission
 from tools.registry import tool_error
 
 logger = logging.getLogger("tools.mcp.client")
 
+EXTENSION = "io.modelcontextprotocol/events"
 _DEFAULT_TTL_MS = 24 * 3600 * 1000
 _REFRESH_AT_FRACTION = 0.8
 _REFRESH_MIN_SLEEP_S, _REFRESH_MAX_SLEEP_S = 30.0, 3600.0
@@ -43,6 +36,12 @@ _refresh_wakers: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]]
 
 def events_enabled(config: dict) -> bool:
     return _parse_boolish((config or {}).get("events"), default=False)
+
+
+def events_available(server) -> bool:
+    caps = getattr(getattr(server, "initialize_result", None), "capabilities", None)
+    version = getattr(getattr(server, "session", None), "protocol_version", None)
+    return isinstance(version, str) and version >= "2026-07-28" and EXTENSION in (getattr(caps, "extensions", None) or {})
 
 
 def _route_name(server_name: str, name: str, arguments: dict) -> str:
@@ -85,8 +84,17 @@ def _event_prompt(server_name: str, name: str, instructions: str) -> str:
 async def _send(session, method: str, params: dict) -> dict:
     from mcp import types
     from pydantic import TypeAdapter
+    wire = getattr(session, "hermes_events", None)
+    if method != "events/list" and wire and params["name"] not in wire.types:
+        await _descriptors(session)
     request = types.Request[dict[str, Any], str](method=method, params=params)
-    return await session.send_request(request, TypeAdapter(dict[str, Any]))
+    try:
+        return await session.send_request(request, TypeAdapter(dict[str, Any]))
+    except Exception as exc:
+        if method == "events/list" or getattr(exc, "code", None) != -32020:
+            raise
+        await _descriptors(session)
+        return await session.send_request(request, TypeAdapter(dict[str, Any]))
 
 
 def _mcp_error(exc: BaseException) -> Optional[dict]:
@@ -101,7 +109,7 @@ def _subscribe_params(route_name: str, route: dict, url_base: str, state: dict) 
     params = {"name": event["name"], "arguments": event["arguments"],
               "delivery": {"mode": "webhook", "url": _callback_url(url_base, route_name), "secret": route["secret"]},
               "ttlMs": event.get("ttl_ms", _DEFAULT_TTL_MS)}
-    if state.get("cursor"):
+    if isinstance(state.get("cursor"), str):
         params["cursor"] = state["cursor"]
     return params
 
@@ -120,15 +128,16 @@ def _load_state() -> dict[str, dict]:
     return {k: v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
 
 
-def _mutate_state(mutate, *, route_must_exist: Optional[str] = None) -> Any:
+def _mutate_state(mutate, *, route_must_exist: Optional[str] = None, expected_route: Optional[dict] = None) -> Any:
     """Apply *mutate* to the state under the webhook store's lock (never nested inside
     ``_mutate_subscriptions``: the lock is not reentrant). With *route_must_exist*, nothing is written
     and None is returned when that route is gone."""
     from hermes_cli.webhook import _load_subscriptions_unlocked, _subscriptions_lock
-    from utils import atomic_json_write
     with _subscriptions_lock():
         if route_must_exist is not None:
             route = _load_subscriptions_unlocked().get(route_must_exist)
+            if expected_route is not None and route != expected_route:
+                return None
             if not (isinstance(route, dict) and isinstance(route.get("mcp_event"), dict)):
                 return None
         state = _load_state()
@@ -144,19 +153,33 @@ def _store_grant(route_name: str, result: dict, url: str) -> Optional[dict]:
     def mutate(state: dict) -> dict:
         entry = {**state.get(route_name, {}), "subscription_id": result.get("id"),
                  "refresh_before": result.get("refreshBefore"), "granted_at": time.time(), "url": url}
-        if result.get("cursor"):
+        if isinstance(result.get("cursor"), str):
             entry["cursor"] = result["cursor"]
+        else:
+            entry.pop("cursor", None)
         state[route_name] = entry
         return entry
     return _mutate_state(mutate, route_must_exist=route_name)
 
 
-def store_cursor(route_name: str, cursor: str) -> None:
+def store_cursor(route_name: str, cursor: Optional[str]) -> None:
     """Persist the newest replay cursor the server sent for a route (occurrences and ``gap``)."""
     def mutate(state: dict) -> None:
-        state[route_name] = {**state.get(route_name, {}), "cursor": cursor}
+        entry = state.setdefault(route_name, {})
+        if cursor is None:
+            entry.pop("cursor", None)
+        else:
+            entry["cursor"] = cursor
     if _load_state().get(route_name, {}).get("cursor") != cursor:
         _mutate_state(mutate, route_must_exist=route_name)
+
+
+def mark_coalesced_admission(route_name, delivery_ids):
+    """Retain receipts for signed local deliveries that the gateway admitted after its debounce."""
+    def save(state):
+        entry = state.setdefault(route_name, {})
+        entry["admitted_ids"] = list(dict.fromkeys([*entry.get("admitted_ids", []), *delivery_ids]))[-256:]
+    _mutate_state(save, route_must_exist=route_name)
 
 
 def drop_state(route_name: str) -> None:
@@ -176,20 +199,30 @@ def _refresh_due_at(state: dict) -> float:
         expires = datetime.fromisoformat(str(refresh_before)).timestamp()
     except ValueError:
         return 0.0
-    return min(granted_at + (expires - granted_at) * _REFRESH_AT_FRACTION, expires - 60)
+    lifetime = expires - granted_at
+    margin = min(60, lifetime / 2)
+    return min(granted_at + lifetime * _REFRESH_AT_FRACTION, expires - margin)
 
 
-def _write_route(route_name: str, route: Optional[dict]) -> None:
-    from hermes_cli.webhook import _mutate_subscriptions
+_ANY_ROUTE = object()
 
-    def mutate(subscriptions: dict) -> None:
+
+def _write_route(route_name: str, route: Optional[dict], *, expected=_ANY_ROUTE) -> bool:
+
+    def mutate(subscriptions: dict) -> bool:
+        if expected is not _ANY_ROUTE and subscriptions.get(route_name) != expected:
+            return False
+        if route is None or route_name not in subscriptions:
+            state = _load_state()
+            if route_name in state:
+                del state[route_name]
+                atomic_json_write(_state_path(), state, mode=0o600)
         if route is None:
             subscriptions.pop(route_name, None)
         else:
             subscriptions[route_name] = route
-    _mutate_subscriptions(mutate)
-    if route is None:
-        drop_state(route_name)
+        return True
+    return webhook._mutate_subscriptions(mutate)
 
 
 def _load_routes(server_name: str) -> dict[str, dict]:
@@ -203,8 +236,17 @@ async def _subscribe_route(session, route_name: str, route: dict, url_base: str)
     lock, not this one), the subscription just granted is released again and None is returned."""
     state = (await asyncio.to_thread(_load_state)).get(route_name, {})
     params = _subscribe_params(route_name, route, url_base, state)
-    result = await _send(session, "events/subscribe", params)
     url = params["delivery"]["url"]
+    if state.get("url") and state["url"] != url:
+        try:
+            await _send(session, "events/unsubscribe", {"name": params["name"], "arguments": params["arguments"],
+                                                        "delivery": {"url": state["url"]}})
+        except Exception as exc:
+            if getattr(exc, "code", None) != _NOT_FOUND:
+                raise
+    result = await _send(session, "events/subscribe", params)
+    if result.get("truncated"):
+        logger.warning("MCP event replay truncated for %s", route_name)
     stored = await asyncio.to_thread(_store_grant, route_name, result, url)
     if stored is None:
         event = route["mcp_event"]
@@ -235,15 +277,18 @@ async def refresh_server_subscriptions(server, *, force: bool,
     states = await asyncio.to_thread(_load_state)
     next_due = float("inf")
     for route_name in routes:
+        if routes[route_name]["mcp_event"].get("mode", "webhook") != "webhook":
+            continue
         due = _refresh_due_at(states.get(route_name, {}))
         if route_name in failures:
             due = max(due, failures[route_name][1])
-        if url_base and (force or due <= time.time()):
+        changed_url = url_base and states.get(route_name, {}).get("url") != _callback_url(url_base, route_name)
+        if url_base and (force or due <= time.time() or (changed_url and route_name not in failures)):
             try:
                 async with server._rpc_lock:
                     route = (await asyncio.to_thread(_load_routes, server.name)).get(route_name)
                     stored = None
-                    if route is not None and route.get("enabled", True) is not False:
+                    if route and route.get("enabled", True) and route["mcp_event"].get("mode", "webhook") == "webhook":
                         stored = await _subscribe_route(server.session, route_name, route, url_base)
                 if stored is None:
                     failures.pop(route_name, None)
@@ -253,7 +298,7 @@ async def refresh_server_subscriptions(server, *, force: bool,
                 if error and error["code"] in _TERMINAL_REFRESH_CODES:
                     logger.warning("MCP server '%s': event subscription %s refused by the server (%s); removing it",
                                    server.name, route_name, error)
-                    await asyncio.to_thread(_write_route, route_name, None)
+                    await asyncio.to_thread(_write_route, route_name, None, expected=route)
                     failures.pop(route_name, None)
                     continue
                 count = failures.get(route_name, (0, 0.0))[0] + 1
@@ -286,7 +331,8 @@ async def run_refresh_loop(server) -> None:
                                exc_info=True)
                 next_due = time.time() + _REFRESH_MIN_SLEEP_S
             force = False
-            delay = min(_REFRESH_MAX_SLEEP_S, max(_REFRESH_MIN_SLEEP_S, next_due - time.time()))
+            remaining = next_due - time.time()
+            delay = min(_REFRESH_MAX_SLEEP_S, remaining) if remaining > 0 else _REFRESH_MIN_SLEEP_S
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(wake.wait(), timeout=delay)
     finally:
@@ -298,42 +344,85 @@ async def run_refresh_loop(server) -> None:
 
 
 def start_refresh_task(server) -> Optional[asyncio.Task]:
-    return asyncio.create_task(run_refresh_loop(server)) if events_enabled(server._config) else None
+    if events_enabled(server._config) and events_available(server):
+        return server.session.hermes_events.start_readers(server)
+    return None
+
+
+# ---- utility tools ----
+
+async def _descriptors(session):
+    wire = getattr(session, "hermes_events", None)
+    events, cursor, pages = [], None, 0
+    while True:
+        result = await _send(session, "events/list", {"cursor": cursor} if cursor is not None else {})
+        pages += 1
+        page = result.get("events") or []
+        events.extend(wire.validated_types(page) if wire else page)
+        cursor = result.get("nextCursor")
+        if cursor is None or pages >= _MAX_LIST_PAGES:
+            break
+    if wire:
+        wire.types = {event["name"]: event for event in events}
+        wire.truncated = cursor is not None
+    return events, cursor
 
 
 async def _list_event_types(session, args: dict, server_name: str) -> dict:
-    events, cursor, pages = [], None, 0
-    while True:
-        result = await _send(session, "events/list", {"cursor": cursor} if cursor else {})
-        pages += 1
-        events.extend(result.get("events") or [])
-        cursor = result.get("nextCursor")
-        if not cursor or pages >= _MAX_LIST_PAGES:
-            break
+    events, cursor = await _descriptors(session)
     routes = await asyncio.to_thread(_load_routes, server_name)
     states = await asyncio.to_thread(_load_state)
     subscribed = [{"name": r["mcp_event"]["name"], "arguments": r["mcp_event"]["arguments"],
+                   "delivery": r["mcp_event"].get("mode", "webhook"),
                    "deliver": r.get("deliver", "log"), "refreshBefore": states.get(n, {}).get("refresh_before"),
+                   **({"unsupportedDestination": True} if r.get("deliver") == "session" else {}),
                    **({"enabled": False} if r.get("enabled", True) is False else {})}
                   for n, r in routes.items()]
     listed = {"events": events, "subscriptions": subscribed}
-    if cursor:
+    if cursor is not None:
         listed["truncated"] = (f"The server has more than {_MAX_LIST_PAGES} pages of event types; "
                                f"these are the first {len(events)}.")
     return listed
 
 
+_SESSION_DESTINATION_ERROR = "Session delivery is unavailable. Use a gateway destination such as log."
+_STORED_SESSION_ERROR = "This saved subscription belongs to a session. Manage it with the client that created it."
+
+
+def choose_mode(offered, requested, callback):
+    usable = [mode for mode in ("webhook", "push", "poll")
+              if mode in offered and (mode != "webhook" or callback)]
+    if requested:
+        if requested not in usable:
+            raise ValueError(f"Cannot use {requested!r}. Available delivery modes: {usable}")
+        return requested
+    if not usable:
+        raise ValueError("No usable delivery mode; webhook requires an HTTPS public_url")
+    return usable[0]
+
+
 async def _subscribe_event(session, args: dict, server_name: str) -> dict:
+    if args.get("deliver") == "session":
+        return {"error": _SESSION_DESTINATION_ERROR}
     url_base = _callback_base()
-    if url_base is None:
-        return {"error": "MCP events need the gateway's webhook listener reachable over HTTPS: set "
-                         "platforms.webhook.extra.public_url in config.yaml and run the gateway."}
     arguments = args.get("arguments") or {}
     route_name = _route_name(server_name, args["name"], arguments)
     existing = (await asyncio.to_thread(_load_routes, server_name)).get(route_name)
+    if existing and existing.get("deliver") == "session":
+        return {"error": _STORED_SESSION_ERROR}
     if existing is not None and existing.get("enabled", True) is False:
         return {"error": f"The subscription to '{args['name']}' with these arguments is turned off in the "
                          "webhook dashboard. Turn it back on there to resume it."}
+    descriptors, _ = await _descriptors(session)
+    descriptor = next((entry for entry in descriptors if entry["name"] == args["name"]), None)
+    if descriptor is None:
+        return {"error": "Unknown or invalid event type"}
+    try:
+        mode = choose_mode(descriptor.get("delivery", []), args.get("delivery"), url_base)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    if existing and existing["mcp_event"].get("mode", "webhook") != mode:
+        return {"error": "Unsubscribe before changing delivery mode"}
     deliver_extra = {"chat_id": args["deliver_chat_id"]} if args.get("deliver_chat_id") else {}
     route = {
         "description": f"MCP event {args['name']} from {server_name}",
@@ -343,20 +432,26 @@ async def _subscribe_event(session, args: dict, server_name: str) -> dict:
         **({"deliver_extra": deliver_extra} if deliver_extra else {}),
         "created_at": (existing or {}).get("created_at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "mcp_event": {"server": server_name, "name": args["name"], "arguments": arguments}}
+    if mode != "webhook":
+        route["mcp_event"]["mode"] = mode
     # MCP servers sign with Standard Webhooks, so a new route is pinned to the timestamp-bound family; an
     # existing route keeps its pin or its absence, so a resubscribe still republishes identical bytes.
     if existing is None:
         route["signature"] = "generic"
     elif "signature" in existing:
         route["signature"] = existing["signature"]
-    if existing is None:
-        await asyncio.to_thread(drop_state, route_name)
     # The route must exist before subscribing: the server verifies the callback with a signed challenge.
-    await asyncio.to_thread(_write_route, route_name, route)
+    if not await asyncio.to_thread(_write_route, route_name, route, expected=existing):
+        return {"error": "Subscription changed while preparing the route"}
+    if mode != "webhook":
+        return {"subscribed": {"name": args["name"], "arguments": arguments,
+                               "delivery": mode, "deliver": route["deliver"]}}
+    # choose_mode only offers webhook with an HTTPS callback.
+    assert url_base is not None
     try:
         stored = await _subscribe_route(session, route_name, route, url_base)
     except Exception as exc:
-        await asyncio.to_thread(_write_route, route_name, existing)
+        await asyncio.to_thread(_write_route, route_name, existing, expected=route)
         error = _mcp_error(exc)
         if error is None:
             raise
@@ -374,6 +469,12 @@ async def _unsubscribe_event(session, args: dict, server_name: str) -> dict:
     route = (await asyncio.to_thread(_load_routes, server_name)).get(route_name)
     if route is None:
         return {"error": f"No subscription to '{args['name']}' with these arguments on '{server_name}'"}
+    if route.get("deliver") == "session":
+        return {"error": _STORED_SESSION_ERROR}
+    if route["mcp_event"].get("mode", "webhook") != "webhook":
+        if not await asyncio.to_thread(_write_route, route_name, None, expected=route):
+            return {"error": "Subscription changed while unsubscribing"}
+        return {"unsubscribed": {"name": args["name"], "arguments": arguments}}
     state = (await asyncio.to_thread(_load_state)).get(route_name, {})
     url = state.get("url") or _callback_url(_callback_base() or "", route_name)
     try:
@@ -384,13 +485,16 @@ async def _unsubscribe_event(session, args: dict, server_name: str) -> dict:
         if error is None:
             raise
         if error["code"] != _NOT_FOUND:
-            return {"error": error}  # keep the route: the server may still deliver, and a retry needs it
-    await asyncio.to_thread(_write_route, route_name, None)
+            return {"error": error}
+    if not await asyncio.to_thread(_write_route, route_name, None, expected=route):
+        return {"error": "Subscription changed while unsubscribing"}
     return {"unsubscribed": {"name": args["name"], "arguments": arguments}}
 
 
 def _subscribe_args_error(args: dict) -> Optional[str]:
     """Validation for ``subscribe_event`` that runs before the user is asked to approve it."""
+    if args.get("deliver") == "session":
+        return _SESSION_DESTINATION_ERROR
     instructions = args.get("instructions")
     if instructions is not None and not isinstance(instructions, str):
         return "'instructions' must be a string"
@@ -437,6 +541,8 @@ def _make_events_handler(op: str, label: str, rpc, *, needs_name: bool = True, n
                 return tool_error("Missing required parameter 'name'")
             if args.get("arguments") is not None and not isinstance(args["arguments"], dict):
                 return tool_error("'arguments' must be an object")
+            if not events_available(server):
+                return tool_error("Server has not negotiated MCP Events")
             if needs_consent:
                 if invalid := _subscribe_args_error(args):
                     return tool_error(invalid)
@@ -446,6 +552,8 @@ def _make_events_handler(op: str, label: str, rpc, *, needs_name: bool = True, n
             async def _call():
                 async with server._rpc_lock:
                     _check_call_admission(server)
+                    if not events_available(server):
+                        return tool_error("Server has not negotiated MCP Events")
                     result = await rpc(server.session, args, server_name)
                 return json.dumps(result, ensure_ascii=False)
             return _handlers._dispatch(
